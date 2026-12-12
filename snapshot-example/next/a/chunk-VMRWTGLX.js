@@ -1,0 +1,8 @@
+import{g as l}from"/next/a/chunk-NAMJLQXU.js";import{b as g,c as n,i as a}from"/next/a/chunk-KU4QNH4I.js";import{c as d,e as u,g as c}from"/next/a/chunk-EM2DSG5S.js";d();u();c();var s=240,o=10,p=class extends a{static properties={stat:{attribute:!1},anchor:{attribute:!1}};static styles=[a.styles,g`
+    :host { position: fixed; z-index: 60; pointer-events: none; width: ${s}px; }
+    :host(:not([shown])) { display: none; }
+    .tip { box-sizing: border-box; display: grid; gap: 4px; padding: 9px 12px; border: 3px solid var(--gw-line); border-radius: var(--gw-rc);
+      background: var(--gw-card); box-shadow: 0 4px 0 var(--gw-line); color: var(--gw-ink); font-size: 13px; line-height: 1.35; }
+    h4 { margin: 0; font: 700 15px/1.2 var(--gw-tx); color: var(--gw-title); }
+    p { margin: 0; }
+  `];constructor(){super(),this.stat=null,this.anchor=null}willUpdate(e){super.willUpdate(e),this.toggleAttribute("shown",!!this.stat&&!!l[this.stat]&&!!this.anchor)}updated(e){super.updated(e);let h=this.anchor;if(!this.hasAttribute("shown")||!h)return;let t=h.getBoundingClientRect(),m=this.offsetHeight,r,i;t.right+o+s<=innerWidth?(r=t.right+o,i=t.top):t.left-o-s>=0?(r=t.left-o-s,i=t.top):(r=t.left+t.width/2-s/2,i=t.bottom+o),r=Math.max(4,Math.min(r,innerWidth-s-4)),i=Math.max(4,Math.min(i,innerHeight-m-4)),this.style.setProperty("left",`${Math.round(r)}px`),this.style.setProperty("top",`${Math.round(i)}px`)}render(){let e=this.stat?l[this.stat]:void 0;return e?n`<div class="tip" role="tooltip"><h4>${e.name}</h4><p>${e.text}</p></div>`:n``}};customElements.get("lg-stat-tip")||customElements.define("lg-stat-tip",p);

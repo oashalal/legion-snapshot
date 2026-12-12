@@ -1,0 +1,1 @@
+import{c as r,e as n,g as a}from"/next/a/chunk-EM2DSG5S.js";r();n();a();var h="lg-chat-share",g="lg-arena-report";function d(o,i){return new Promise(e=>{let t={to:o,att:i,done:e};globalThis.dispatchEvent(new CustomEvent(h,{detail:t})),t.taken||e("Чат не открыт - обнови страницу")})}export{h as a,g as b,d as c};
