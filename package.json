@@ -7,13 +7,14 @@
     "snapshot": "node snapshot.js",
     "login": "node snapshot.js --login",
     "watch": "node watch.js",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --test"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "type": "commonjs",
   "dependencies": {
+    "acorn": "^8.19.2",
     "diff": "^9.0.0",
     "js-beautify": "^2.0.3",
     "openai": "^7.74.0",

@@ -1,0 +1,102 @@
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { generateSmartDiff, parseVersion, matchModules, diffAssets } = require('../generate-changelog');
+const { crawlHiddenAssets } = require('../snapshot');
+
+const EXAMPLE = path.join(__dirname, '..', 'snapshot-example');
+
+function tree(t, files) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'legion-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    for (const [name, content] of Object.entries(files)) {
+        fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
+        fs.writeFileSync(path.join(dir, name), content);
+    }
+    return dir;
+}
+
+// Соответствие "старое имя -> новое имя" по результату сопоставления
+function pairNames(oldDir, newDir) {
+    return Object.fromEntries([...matchModules(parseVersion(oldDir), parseVersion(newDir))]
+        .map(([o, n]) => [o.baseName, n.baseName]));
+}
+
+async function crawl(t, site, limits) {
+    const outputDir = tree(t, { 'index.html': site['/'] });
+    const savedUrls = new Set(['/']);
+    const requests = [];
+    const page = { request: { get: async (url) => {
+        const p = new URL(url).pathname;
+        requests.push(p);
+        return { ok: () => p in site, status: () => 404, body: async () => Buffer.from(site[p]) };
+    } } };
+    const saveAsset = (url, buffer) => {
+        const p = new URL(url).pathname;
+        fs.mkdirSync(path.dirname(path.join(outputDir, p)), { recursive: true });
+        fs.writeFileSync(path.join(outputDir, p), buffer);
+        savedUrls.add(p);
+    };
+    const result = await crawlHiddenAssets(page, { outputDir, targetOrigin: 'https://x.test', savedUrls, saveAsset, limits });
+    return { requests, result };
+}
+
+const SITE = {
+    '/': '<script src="/next/a/a.js"></script>',
+    '/next/a/a.js': 'import"/next/a/b.js";',
+    '/next/a/b.js': 'import"/next/a/a.js";import"/next/a/c.css";import"/next/a/gone.js";',
+    '/next/a/c.css': 'x{src:url(/next/a/f.woff2)}',
+    '/next/a/f.woff2': 'font',
+};
+
+test('обход рекурсивный, без повторов при циклах и ошибках', async (t) => {
+    const { requests, result } = await crawl(t, SITE);
+    assert.deepStrictEqual(requests.sort(), ['/next/a/a.js', '/next/a/b.js', '/next/a/c.css', '/next/a/f.woff2', '/next/a/gone.js']);
+    assert.deepStrictEqual(result.failed, ['/next/a/gone.js (HTTP 404)']);
+    assert.strictEqual(result.limitReached, false);
+});
+
+test('обход останавливается по лимиту', async (t) => {
+    const { requests, result } = await crawl(t, SITE, { maxAssets: 2, maxTotalBytes: 1e6 });
+    assert.strictEqual(requests.length, 2);
+    assert.strictEqual(result.limitReached, true);
+});
+
+test('ассеты: добавлен, изменен, удален; смена только хэша имени не считается', (t) => {
+    const a = tree(t, { 'a/pic-AAAAAAAA.webp': '1', 'a/same-AAAAAAAA.woff2': 'f', 'a/old.json': '{}' });
+    const b = tree(t, { 'a/pic-BBBBBBBB.webp': '2', 'a/same-BBBBBBBB.woff2': 'f', 'a/new.json': '[]' });
+    assert.strictEqual(diffAssets(a, b), [
+        '=== [ASSETS] Остальные файлы ===',
+        '+ добавлен: a/new.json',
+        '* изменен: a/pic-AAAAAAAA.webp -> a/pic-BBBBBBBB.webp',
+        '- удален: a/old.json',
+    ].join('\n'));
+});
+
+test('маленький чанк с измененной строкой и переименованными переменными остается той же парой', (t) => {
+    const a = tree(t, { 'chunk-AAAAAAAA.js': 'var a=e=>e.title+"Награда";export{a as x};' });
+    const b = tree(t, { 'chunk-BBBBBBBB.js': 'var q=n=>n.title+"Приз";export{q as x};' });
+    assert.deepStrictEqual(pairNames(a, b), { 'chunk-AAAAAAAA.js': 'chunk-BBBBBBBB.js' });
+});
+
+test('одинаковые по коду чанки различаются по тому, кто их импортирует', (t) => {
+    const chunk = (s) => `export const v="${s}";`;
+    const owner = (kind, c) => `import{v}from"./${c}";export function ${kind}(){return document.querySelector(".${kind}").append(v)}`;
+    const a = tree(t, {
+        'chunk-AAAAAAA1.js': chunk('one'), 'chunk-AAAAAAA2.js': chunk('two'),
+        'tab-AAAAAAAA.js': owner('tab', 'chunk-AAAAAAA1.js'), 'pop-AAAAAAAA.js': owner('pop', 'chunk-AAAAAAA2.js'),
+    });
+    const b = tree(t, {
+        'chunk-BBBBBBB1.js': chunk('uno'), 'chunk-BBBBBBB2.js': chunk('dos'),
+        'tab-BBBBBBBB.js': owner('tab', 'chunk-BBBBBBB2.js'), 'pop-BBBBBBBB.js': owner('pop', 'chunk-BBBBBBB1.js'),
+    });
+    const pairs = pairNames(a, b);
+    assert.strictEqual(pairs['chunk-AAAAAAA1.js'], 'chunk-BBBBBBB2.js');
+    assert.strictEqual(pairs['chunk-AAAAAAA2.js'], 'chunk-BBBBBBB1.js');
+});
+
+test('снапшот, сравненный сам с собой, дает пустой diff', () => {
+    assert.strictEqual(generateSmartDiff(EXAMPLE, EXAMPLE), '');
+});

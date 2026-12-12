@@ -7,47 +7,68 @@ const TARGET_ORIGIN = 'https://legiongame.gg';
 const DEFAULT_OUTPUT_DIR = path.join(__dirname, 'legiongame.gg');
 const DEFAULT_AUTH_STATE_FILE = path.join(__dirname, 'auth.json');
 
-// Поиск скрытых чанков и шрифтов внутри уже скачанных JS и CSS файлов
-async function crawlHiddenAssets(page, { outputDir, targetOrigin, savedUrls, saveAsset }) {
+// Защита рекурсивного обхода от циклов и неограниченной докачки
+const CRAWL_LIMITS = { maxAssets: 2000, maxTotalBytes: 500 * 1024 * 1024 };
+const ASSET_REGEX = /["'(`](\/next\/a\/[a-zA-Z0-9_.-]+\.(?:js|css|woff2|png|jpg|webp|svg|json))["')`]/g;
+const SCANNABLE_REGEX = /\.(?:js|css|html)$/i;
+
+// Поиск скрытых чанков и шрифтов: в ширину по ссылкам из всех скачанных JS, CSS и HTML, включая докачанные
+async function crawlHiddenAssets(page, { outputDir, targetOrigin, savedUrls, saveAsset, limits = CRAWL_LIMITS }) {
   console.log('\n--- Поиск невызванных чанков и шрифтов в коде ---');
-  const assetRegex = /["'(`](\/next\/a\/[a-zA-Z0-9_.-]+\.(?:js|css|woff2|png|jpg|webp|svg|json))["')`]/g;
-  const discoveredPaths = new Set();
+  // Очередь начинается с файлов текущего запуска: остатки прошлых снапшотов в outputDir не сканируются
+  const queue = [...savedUrls];
+  const seen = new Set(queue);
+  const failed = [];
+  let requested = 0;
+  let totalBytes = 0;
+  let limitReached = false;
 
-  function scanDir(dir) {
-    if (!fs.existsSync(dir)) return;
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      const fullPath = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        scanDir(fullPath);
-      } else if (entry.name.endsWith('.js') || entry.name.endsWith('.css')) {
-        const content = fs.readFileSync(fullPath, 'utf8');
-        assetRegex.lastIndex = 0;
-        let match;
-        while ((match = assetRegex.exec(content)) !== null) {
-          discoveredPaths.add(match[1]);
-        }
-      }
+  for (let i = 0; i < queue.length && !limitReached; i++) {
+    const pathname = queue[i].endsWith('/') ? `${queue[i]}index.html` : queue[i];
+    if (!SCANNABLE_REGEX.test(pathname)) continue;
+
+    let content;
+    try {
+      content = fs.readFileSync(path.join(outputDir, pathname), 'utf8');
+    } catch {
+      continue;
     }
-  }
 
-  scanDir(outputDir);
-
-  for (const relPath of discoveredPaths) {
-    if (!savedUrls.has(relPath)) {
-      const fullUrl = targetOrigin + relPath;
+    for (const [, relPath] of content.matchAll(ASSET_REGEX)) {
+      if (seen.has(relPath)) continue;
+      if (requested >= limits.maxAssets || totalBytes >= limits.maxTotalBytes) {
+        limitReached = true;
+        break;
+      }
+      seen.add(relPath);
+      requested++;
       console.log(`[FOUND] Докачиваем скрытый ассет: ${relPath}`);
       try {
         // Запрашиваем файл через контекст браузера (с сохранением кук и заголовков)
+        const fullUrl = targetOrigin + relPath;
         const response = await page.request.get(fullUrl);
-        if (response.ok()) {
-          const buffer = await response.body();
-          saveAsset(fullUrl, buffer);
+        if (!response.ok()) {
+          failed.push(`${relPath} (HTTP ${response.status()})`);
+          continue;
         }
+        const buffer = await response.body();
+        totalBytes += buffer.length;
+        saveAsset(fullUrl, buffer);
+        if (savedUrls.has(relPath)) queue.push(relPath);
+        else failed.push(`${relPath} (не сохранён)`);
       } catch (e) {
-        console.log(`[SKIP] Не удалось скачать ${relPath}`);
+        failed.push(`${relPath} (${e.message})`);
       }
     }
   }
+
+  if (failed.length) {
+    console.warn(`[WARN] Не скачано ассетов: ${failed.length}\n  ${failed.join('\n  ')}`);
+  }
+  if (limitReached) {
+    console.warn('[WARN] Достигнут лимит обхода, снапшот может быть неполным');
+  }
+  return { failed, limitReached };
 }
 
 async function runLoginMode({
@@ -156,6 +177,7 @@ module.exports = {
   DEFAULT_AUTH_STATE_FILE,
   takeSnapshot,
   runLoginMode,
+  crawlHiddenAssets,
 };
 
 if (require.main === module) {

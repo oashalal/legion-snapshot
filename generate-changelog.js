@@ -1,5 +1,7 @@
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
+const acorn = require('acorn');
 const beautify = require('js-beautify');
 const { createTwoFilesPatch } = require('diff');
 const OpenAI = require('openai');
@@ -13,6 +15,8 @@ const openai = new OpenAI({
     baseURL: API_BASE_URL,
     apiKey: API_KEY,
 });
+
+const CODE_FILE_REGEX = /\.(js|css|html)$/i;
 
 // Поддерживаемые семантические префиксы бандлов (esbuild / Bun)
 const BUNDLE_PREFIXES = ['window', 'tab', 'scene', 'pop', 'landing', 'site', 'chunk'];
@@ -38,6 +42,7 @@ const SYSTEM_PROMPT = `
 2. ИГНОРИРУЙ технический шум: переименование однобуквенных локальных переменных (a, b, t, e), замену хэшей на -HASH, косметическое переформатирование.
 3. Выделяй конкретику: названия новых окон/вкладок, новые текстовые строки (русские/английские), изменения формул, таймеров, цен, шансов, API-эндпоинтов и правки CSS-верстки.
 4. Не выдумывай то, чего нет в коде.
+5. Блок [ASSETS] — список добавленных, измененных и удаленных файлов, не являющихся кодом (картинки, шрифты, JSON и др.). Их содержимое неизвестно: делай выводы только по именам.
 
 Формат вывода (строго в Markdown):
 
@@ -61,7 +66,7 @@ function collectFiles(dir) {
             const fullPath = path.join(currentDir, entry.name);
             if (entry.isDirectory()) {
                 walk(fullPath);
-            } else if (/\.(js|css|html)$/i.test(entry.name)) {
+            } else if (CODE_FILE_REGEX.test(entry.name)) {
                 results.push(fullPath);
             }
         }
@@ -70,19 +75,55 @@ function collectFiles(dir) {
     return results;
 }
 
-// Извлекаем уникальные строковые токены (длиной >= 5 символов) для точного сопоставления файлов между сборками
-function extractStringSignature(code) {
-    const tokens = new Set();
-    const strRegex = /["'`]([^"'`\\\n]{5,60})["'`]/g;
-    let match;
-    while ((match = strRegex.exec(code)) !== null) {
-        const val = match[1].trim();
-        // Игнорируем стандартные JS/DOM слова, оставляем бизнес-логику, классы и тексты
-        if (!/^(function|object|string|number|boolean|undefined|div|span|button|input|className)$/.test(val)) {
-            tokens.add(val);
+// Слова, которые минификатор не переименовывает (всё остальное вне свойств — локальные имена)
+const STABLE_NAMES = new Set(['let', 'static', 'async', 'await', 'yield', 'of', 'get', 'set',
+    'undefined', ...Object.getOwnPropertyNames(globalThis)]);
+const SHINGLE_SIZE = 4;
+
+// Токены кода, устойчивые к переименованию локальных переменных минификатором
+function tokenize(code, ext) {
+    const fallback = () => ({
+        tokens: code.match(/[\p{L}\p{N}_-]+|[^\s\p{L}\p{N}_-]/gu) || [],
+        literals: new Set([...code.matchAll(/["']([^"'\n]{2,200})["']/g)].map((m) => m[1])),
+    });
+    if (ext !== '.js') return fallback();
+
+    const tokens = [];
+    const literals = new Set();
+    try {
+        let prev = '';
+        let prevValue;
+        for (const t of acorn.tokenizer(code, { ecmaVersion: 'latest', sourceType: 'module' })) {
+            const label = t.type.label;
+            let text = t.type.keyword || label;
+            if (label === 'name') {
+                text = prev === '.' || prev === '?.' || STABLE_NAMES.has(t.value) ? t.value : '$id';
+            } else if (label === 'string' || label === 'template' || label === 'num') {
+                // В структуру идет только тип литерала, значения сравниваются отдельно
+                const value = String(t.value);
+                if (value.length > 1) literals.add(value);
+            }
+            // Ключ объекта ({price: 1}) — тоже стабильное имя
+            if (label === ':' && tokens[tokens.length - 1] === '$id') {
+                const before = tokens[tokens.length - 2];
+                if (before === '{' || before === ',') tokens[tokens.length - 1] = prevValue;
+            }
+            tokens.push(text);
+            prev = label;
+            prevValue = t.value;
         }
+    } catch {
+        return fallback();
     }
-    return tokens;
+    return { tokens, literals };
+}
+
+function buildShingles(tokens) {
+    const shingles = new Set();
+    for (let i = 0; i <= Math.max(0, tokens.length - SHINGLE_SIZE); i++) {
+        shingles.add(tokens.slice(i, i + SHINGLE_SIZE).join(' '));
+    }
+    return shingles;
 }
 
 // Коэффициент сходства (Жаккара) двух наборов строк (от 0 до 1)
@@ -94,6 +135,15 @@ function calcSimilarity(setA, setB) {
         if (setB.has(item)) intersection++;
     }
     return intersection / (setA.size + setB.size - intersection);
+}
+
+// Сходство содержимого: структура кода и литералы (тексты, числа).
+// Чем меньше в модулях литералов, тем меньше их вес: одна правка строки не должна разрывать пару.
+function contentSimilarity(a, b) {
+    const structure = calcSimilarity(a.shingles, b.shingles);
+    const count = new Set([...a.literals, ...b.literals]).size;
+    const weight = Math.min(0.5, count / (count + 4));
+    return structure * (1 - weight) + calcSimilarity(a.literals, b.literals) * weight;
 }
 
 // Форматирование и очистка хэшей внутри кода
@@ -122,6 +172,7 @@ function parseVersion(rootDir) {
         const relPath = path.relative(rootDir, absPath).replace(/\\/g, '/');
         const baseName = path.basename(relPath);
         const formatted = formatAndNormalize(absPath);
+        const raw = fs.readFileSync(absPath, 'utf8');
 
         // Пропускаем пустые заглушки вроде chunk-YDJT2IIA.js (0 байт)
         if (!formatted) continue;
@@ -138,73 +189,157 @@ function parseVersion(rootDir) {
             categories.set(category, []);
         }
 
+        const { tokens, literals } = tokenize(formatted, path.extname(baseName).toLowerCase());
+
         categories.get(category).push({
             baseName,
             relPath,
             formatted,
-                signature: extractStringSignature(formatted),
+            shingles: buildShingles(tokens),
+            literals,
+            // Имена бандлов, на которые ссылается файл (до замены хэшей)
+            refs: new Set([...raw.matchAll(INLINE_HASH_REGEX)].map((m) => m[0]).filter((n) => n !== baseName)),
         });
     }
 
     return categories;
 }
 
-// Сопоставление файлов внутри одной категории (например, 6 старых window-*.js с новыми window-*.js)
-function matchFilesInCategory(oldList, newList) {
-    const pairs = [];
-    const unmatchedOld = [...oldList];
-    const unmatchedNew = [...newList];
+// Пороги сопоставления
+const ANCHOR_SCORE = 0.5;       // уверенное совпадение по содержимому
+const ANCHOR_MARGIN = 0.05;     // ...и заметный отрыв от других кандидатов
+const MIN_SCORE = 0.3;          // итоговый порог с учетом связей
+const MIN_CONTENT = 0.15;       // одних связей без общего содержимого недостаточно
+const NEIGHBOR_WEIGHT = 0.4;
 
-    // 1. Сначала ищем точные совпадения по имени или 100% совпадению контента
-    for (let i = unmatchedOld.length - 1; i >= 0; i--) {
-        const o = unmatchedOld[i];
-        const exactIdx = unmatchedNew.findIndex((n) => n.baseName === o.baseName || n.formatted === o.formatted);
-        if (exactIdx !== -1) {
-            pairs.push({ oldFile: o, newFile: unmatchedNew[exactIdx] });
-            unmatchedOld.splice(i, 1);
-            unmatchedNew.splice(exactIdx, 1);
+// Сопоставление модулей двух версий: точные совпадения, затем похожие по коду, затем по связям импортов.
+// Пары образуются только внутри одной категории. Возвращает Map(старый файл -> новый файл).
+function matchModules(oldCats, newCats) {
+    const pairs = new Map();
+    const usedNew = new Set();
+    const link = (o, n) => {
+        pairs.set(o, n);
+        usedNew.add(n);
+    };
+
+    const candidates = [];
+    for (const [cat, oldList] of oldCats) {
+        const newList = newCats.get(cat) || [];
+        for (const o of oldList) {
+            const exact = newList.find((n) => !usedNew.has(n) && (n.baseName === o.baseName || n.formatted === o.formatted));
+            if (exact) link(o, exact);
         }
-    }
-
-    // 2. Оставшиеся измененные файлы сопоставляем по максимальному сходству строковых сигнатур
-    while (unmatchedOld.length > 0 && unmatchedNew.length > 0) {
-        let bestScore = -1;
-        let bestOldIdx = 0;
-        let bestNewIdx = 0;
-
-        for (let i = 0; i < unmatchedOld.length; i++) {
-            for (let j = 0; j < unmatchedNew.length; j++) {
-                const score = calcSimilarity(unmatchedOld[i].signature, unmatchedNew[j].signature);
-                if (score > bestScore) {
-                    bestScore = score;
-                    bestOldIdx = i;
-                    bestNewIdx = j;
-                }
+        for (const o of oldList) {
+            if (pairs.has(o)) continue;
+            for (const n of newList) {
+                if (!usedNew.has(n)) candidates.push({ o, n, content: contentSimilarity(o, n) });
             }
         }
+    }
 
-        // Если сходство выше 25% — это один и тот же модуль после обновления
-        if (bestScore >= 0.25) {
-            pairs.push({
-                oldFile: unmatchedOld[bestOldIdx],
-                newFile: unmatchedNew[bestNewIdx],
-            });
-            unmatchedOld.splice(bestOldIdx, 1);
-            unmatchedNew.splice(bestNewIdx, 1);
-        } else {
-            break; // Остались только полностью удаленные или полностью новые модули
+    candidates.sort((a, b) => b.content - a.content);
+    for (const c of candidates) {
+        if (c.content < ANCHOR_SCORE || pairs.has(c.o) || usedNew.has(c.n)) continue;
+        const ambiguous = candidates.some((x) => x !== c && (x.o === c.o || x.n === c.n)
+            && x.content > c.content - ANCHOR_MARGIN);
+        if (!ambiguous) link(c.o, c.n);
+    }
+
+    // Связи: кого импортирует модуль и кто импортирует его
+    const buildGraph = (cats) => {
+        const byName = new Map([...cats.values()].flat().map((f) => [f.baseName, f]));
+        const graph = new Map([...byName.values()].map((f) => [f, { out: new Set(), in: new Set() }]));
+        for (const f of byName.values()) {
+            for (const name of f.refs) {
+                const target = byName.get(name);
+                if (!target) continue;
+                graph.get(f).out.add(target);
+                graph.get(target).in.add(f);
+            }
         }
-    }
+        return graph;
+    };
+    const oldGraph = buildGraph(oldCats);
+    const newGraph = buildGraph(newCats);
 
-    // 3. Добавляем полностью удаленные и полностью новые модули
-    for (const o of unmatchedOld) {
-        pairs.push({ oldFile: o, newFile: null });
-    }
-    for (const n of unmatchedNew) {
-        pairs.push({ oldFile: null, newFile: n });
+    // Доля уже сопоставленных соседей, совпадающих у кандидатов
+    const neighborScore = (o, n) => {
+        let common = 0;
+        let total = 0;
+        for (const dir of ['out', 'in']) {
+            const a = new Set([...(oldGraph.get(o)?.[dir] || [])].map((f) => pairs.get(f)).filter(Boolean));
+            const b = new Set([...(newGraph.get(n)?.[dir] || [])].filter((f) => usedNew.has(f)));
+            for (const item of a) if (b.has(item)) common++;
+            total += new Set([...a, ...b]).size;
+        }
+        return total ? common / total : null;
+    };
+
+    // По одной лучшей паре за проход: каждая новая пара уточняет оценки соседей
+    for (;;) {
+        let best = null;
+        for (const c of candidates) {
+            if (pairs.has(c.o) || usedNew.has(c.n) || c.content < MIN_CONTENT) continue;
+            const neighbors = neighborScore(c.o, c.n);
+            const score = neighbors === null
+                ? c.content
+                : c.content * (1 - NEIGHBOR_WEIGHT) + neighbors * NEIGHBOR_WEIGHT;
+            if (score >= MIN_SCORE && (!best || score > best.score)) best = { ...c, score };
+        }
+        if (!best) break;
+        link(best.o, best.n);
     }
 
     return pairs;
+}
+
+// Все файлы, не попадающие в diff кода: относительный путь и хэш содержимого
+function collectAssets(rootDir) {
+    const assets = [];
+    function walk(dir) {
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+            const fullPath = path.join(dir, entry.name);
+            if (entry.isDirectory()) {
+                walk(fullPath);
+            } else if (!CODE_FILE_REGEX.test(entry.name) && !entry.name.startsWith('.')) {
+                const relPath = path.relative(rootDir, fullPath).replace(/\\/g, '/');
+                assets.push({
+                    relPath,
+                    // Имя без хэша сборки: crowd-TND3XJXQ.webp -> crowd.webp
+                    key: relPath.replace(/-[A-Z0-9]{8}(?=\.[A-Za-z0-9]+$)/, ''),
+                    hash: crypto.createHash('sha256').update(fs.readFileSync(fullPath)).digest('hex'),
+                });
+            }
+        }
+    }
+    walk(rootDir);
+    return assets.sort((a, b) => a.relPath.localeCompare(b.relPath));
+}
+
+// Список добавленных, измененных и удаленных ассетов
+function diffAssets(oldDir, newDir) {
+    let oldLeft = collectAssets(oldDir);
+    let newLeft = collectAssets(newDir);
+    const take = (same, onPair) => {
+        oldLeft = oldLeft.filter((o) => {
+            const i = newLeft.findIndex((n) => same(o, n));
+            if (i === -1) return true;
+            onPair(o, newLeft.splice(i, 1)[0]);
+            return false;
+        });
+    };
+    const changed = [];
+    // Сначала тот же путь, затем то же содержимое под новым хэшем в имени, затем то же логическое имя
+    take((o, n) => o.relPath === n.relPath && o.hash === n.hash, () => {});
+    take((o, n) => o.key === n.key && o.hash === n.hash, () => {});
+    take((o, n) => o.key === n.key, (o, n) => changed.push(o.relPath === n.relPath ? o.relPath : `${o.relPath} -> ${n.relPath}`));
+
+    const lines = [
+        ...newLeft.map((a) => `+ добавлен: ${a.relPath}`),
+        ...changed.map((c) => `* изменен: ${c}`),
+        ...oldLeft.map((a) => `- удален: ${a.relPath}`),
+    ];
+    return lines.length ? `=== [ASSETS] Остальные файлы ===\n${lines.join('\n')}` : '';
 }
 
 // Генерация полного Diff по всем категориям
@@ -213,14 +348,21 @@ function generateSmartDiff(oldDir, newDir) {
     const newCats = parseVersion(newDir);
     const allCategories = new Set([...oldCats.keys(), ...newCats.keys()]);
 
-    const patches = [];
+    // Ассеты идут первыми, чтобы не потеряться при обрезке по лимиту
+    const assetList = diffAssets(oldDir, newDir);
+    const patches = assetList ? [assetList] : [];
+    const matched = matchModules(oldCats, newCats);
+    const matchedNew = new Set(matched.values());
 
     for (const cat of allCategories) {
         const oldList = oldCats.get(cat) || [];
         const newList = newCats.get(cat) || [];
         const tag = cat.split('_')[0].toUpperCase(); // [WINDOW], [TAB], [SCENE], [POP], [SITE], [CHUNK]
 
-        const pairs = matchFilesInCategory(oldList, newList);
+        const pairs = [
+            ...oldList.map((o) => ({ oldFile: o, newFile: matched.get(o) || null })),
+            ...newList.filter((n) => !matchedNew.has(n)).map((n) => ({ oldFile: null, newFile: n })),
+        ];
 
         for (const { oldFile, newFile } of pairs) {
             // Случай 1: Модуль не изменился
@@ -321,7 +463,11 @@ async function main() {
     }
 }
 
-main().catch((err) => {
-    console.error('Ошибка выполнения:', err);
-    process.exit(1);
-});
+if (require.main === module) {
+    main().catch((err) => {
+        console.error('Ошибка выполнения:', err);
+        process.exit(1);
+    });
+}
+
+module.exports = { generateSmartDiff, parseVersion, matchModules, diffAssets };
