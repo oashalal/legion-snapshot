@@ -4,7 +4,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { generateSmartDiff, parseVersion, matchModules, diffAssets } = require('../generate-changelog');
-const { crawlHiddenAssets } = require('../snapshot');
+const { crawlHiddenAssets, parseConcurrency } = require('../snapshot');
 
 const EXAMPLE = path.join(__dirname, '..', 'snapshot-example');
 
@@ -77,6 +77,30 @@ test('обход рекурсивный, без повторов при цикл
     assert.deepStrictEqual(requests.sort(), ['/next/a/a.js', '/next/a/b.js', '/next/a/c.css', '/next/a/f.woff2', '/next/a/gone.js']);
     assert.deepStrictEqual(result.failed, ['/next/a/gone.js (HTTP 404)']);
     assert.strictEqual(result.limitReached, false);
+});
+
+test('загрузки идут параллельно, но не больше заданного числа', async (t) => {
+    const names = Array.from({ length: 20 }, (_, i) => `/next/a/f${i}.woff2`);
+    const outputDir = tree(t, { 'index.html': names.map((n) => `"${n}"`).join(' ') });
+    let active = 0;
+    let peak = 0;
+    let done = 0;
+    const page = { request: { get: async () => {
+        peak = Math.max(peak, ++active);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        active--;
+        return { ok: () => true, status: () => 200, body: async () => Buffer.from('x') };
+    } } };
+    const savedUrls = new Set(['/']);
+    const saveAsset = (url) => { done++; savedUrls.add(new URL(url).pathname); };
+    await crawlHiddenAssets(page, { outputDir, targetOrigin: 'https://x.test', savedUrls, saveAsset, concurrency: 4 });
+    assert.strictEqual(peak, 4);
+    assert.strictEqual(done, 20);
+});
+
+test('число загрузок проверяется', () => {
+    assert.strictEqual(parseConcurrency('16'), 16);
+    for (const bad of ['0', '65', '2.5', 'abc']) assert.throws(() => parseConcurrency(bad));
 });
 
 test('обход останавливается по лимиту', async (t) => {
