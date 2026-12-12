@@ -51,6 +51,27 @@ const SITE = {
     '/next/a/f.woff2': 'font',
 };
 
+test('файлы по одному имени берутся из /next/a/, в том числе перечисленные в JSON', async (t) => {
+    const { requests, result } = await crawl(t, {
+        '/': '<script src="/next/a/a.js"></script>',
+        '/next/a/a.js': 'var i={x:"icon-AAAAAAA1.webp"},f="items-AAAAAAA2.json",no="town-${r}.json",p="logo.png";',
+        '/next/a/icon-AAAAAAA1.webp': 'img',
+        '/next/a/items-AAAAAAA2.json': '{"art":"item-AAAAAAA3.webp"}',
+        '/next/a/item-AAAAAAA3.webp': 'img',
+    });
+    assert.deepStrictEqual(requests.sort(), ['/next/a/a.js', '/next/a/icon-AAAAAAA1.webp',
+        '/next/a/item-AAAAAAA3.webp', '/next/a/items-AAAAAAA2.json']);
+    assert.deepStrictEqual(result.failed, []);
+});
+
+test('JSON: в diff попадают измененные значения, но не порядок ключей', (t) => {
+    const a = tree(t, { 'items-AAAAAAAA.json': '{"sword":{"atk":5,"price":100}}', 'cfg-AAAAAAAA.json': '{"a":1,"b":2}' });
+    const b = tree(t, { 'items-BBBBBBBB.json': '{"sword":{"price":150,"atk":5}}', 'cfg-BBBBBBBB.json': '{ "b": 2, "a": 1 }' });
+    const diff = diffAssets(a, b);
+    assert.match(diff, /-    "price": 100\n\+    "price": 150/);
+    assert.strictEqual(diff.match(/=== \[JSON\]/g).length, 1);
+});
+
 test('обход рекурсивный, без повторов при циклах и ошибках', async (t) => {
     const { requests, result } = await crawl(t, SITE);
     assert.deepStrictEqual(requests.sort(), ['/next/a/a.js', '/next/a/b.js', '/next/a/c.css', '/next/a/f.woff2', '/next/a/gone.js']);
@@ -67,7 +88,7 @@ test('обход останавливается по лимиту', async (t) =>
 test('ассеты: добавлен, изменен, удален; смена только хэша имени не считается', (t) => {
     const a = tree(t, { 'a/pic-AAAAAAAA.webp': '1', 'a/same-AAAAAAAA.woff2': 'f', 'a/old.json': '{}' });
     const b = tree(t, { 'a/pic-BBBBBBBB.webp': '2', 'a/same-BBBBBBBB.woff2': 'f', 'a/new.json': '[]' });
-    assert.strictEqual(diffAssets(a, b), [
+    assert.strictEqual(diffAssets(a, b).split('\n\n')[0], [
         '=== [ASSETS] Остальные файлы ===',
         '+ добавлен: a/new.json',
         '* изменен: a/pic-AAAAAAAA.webp -> a/pic-BBBBBBBB.webp',

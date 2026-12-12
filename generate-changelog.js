@@ -16,6 +16,7 @@ const openai = new OpenAI({
     apiKey: API_KEY,
 });
 
+const MAX_FILE_CHARS = 500000; // предел на содержимое одного нового файла или JSON
 const CODE_FILE_REGEX = /\.(js|css|html)$/i;
 
 // Поддерживаемые семантические префиксы бандлов (esbuild / Bun)
@@ -42,7 +43,8 @@ const SYSTEM_PROMPT = `
 2. ИГНОРИРУЙ технический шум: переименование однобуквенных локальных переменных (a, b, t, e), замену хэшей на -HASH, косметическое переформатирование.
 3. Выделяй конкретику: названия новых окон/вкладок, новые текстовые строки (русские/английские), изменения формул, таймеров, цен, шансов, API-эндпоинтов и правки CSS-верстки.
 4. Не выдумывай то, чего нет в коде.
-5. Блок [ASSETS] — список добавленных, измененных и удаленных файлов, не являющихся кодом (картинки, шрифты, JSON и др.). Их содержимое неизвестно: делай выводы только по именам.
+5. Блок [ASSETS] — список добавленных, измененных и удаленных файлов, не являющихся кодом (картинки, шрифты, JSON и др.). Об их содержимом делай выводы только по именам.
+6. Блоки [JSON] — изменения содержимого файлов данных игры (каталог вещей и др.). Описывай конкретные изменения значений.
 
 Формат вывода (строго в Markdown):
 
@@ -316,6 +318,28 @@ function collectAssets(rootDir) {
     return assets.sort((a, b) => a.relPath.localeCompare(b.relPath));
 }
 
+// JSON в стабильном виде: порядок ключей и форматирование не должны давать изменений
+function normalizeJson(filePath) {
+    const text = fs.readFileSync(filePath, 'utf8');
+    const sortKeys = (_, value) => (value && typeof value === 'object' && !Array.isArray(value)
+        ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1)))
+        : value);
+    try {
+        return `${JSON.stringify(JSON.parse(text), sortKeys, 2)}\n`;
+    } catch {
+        return text;
+    }
+}
+
+// Diff содержимого измененного или нового JSON (oldPath === null)
+function jsonPatch(oldPath, newPath, oldName, newName) {
+    const before = oldPath ? normalizeJson(oldPath) : '';
+    const after = normalizeJson(newPath);
+    if (before === after) return '';
+    const patch = createTwoFilesPatch(oldName, newName, before, after, '', '', { context: 3 });
+    return `=== [JSON] ${oldPath ? `${oldName} -> ` : '[NEW FILE] '}${newName} ===\n${patch.slice(0, MAX_FILE_CHARS)}`;
+}
+
 // Список добавленных, измененных и удаленных ассетов
 function diffAssets(oldDir, newDir) {
     let oldLeft = collectAssets(oldDir);
@@ -332,14 +356,25 @@ function diffAssets(oldDir, newDir) {
     // Сначала тот же путь, затем то же содержимое под новым хэшем в имени, затем то же логическое имя
     take((o, n) => o.relPath === n.relPath && o.hash === n.hash, () => {});
     take((o, n) => o.key === n.key && o.hash === n.hash, () => {});
-    take((o, n) => o.key === n.key, (o, n) => changed.push(o.relPath === n.relPath ? o.relPath : `${o.relPath} -> ${n.relPath}`));
+    const jsonPatches = [];
+    const isJson = (a) => /\.json$/i.test(a.relPath);
+    take((o, n) => o.key === n.key, (o, n) => {
+        changed.push(o.relPath === n.relPath ? o.relPath : `${o.relPath} -> ${n.relPath}`);
+        if (isJson(n)) {
+            jsonPatches.push(jsonPatch(path.join(oldDir, o.relPath), path.join(newDir, n.relPath), o.relPath, n.relPath));
+        }
+    });
+    for (const a of newLeft.filter(isJson)) {
+        jsonPatches.push(jsonPatch(null, path.join(newDir, a.relPath), '/dev/null', a.relPath));
+    }
 
     const lines = [
         ...newLeft.map((a) => `+ добавлен: ${a.relPath}`),
         ...changed.map((c) => `* изменен: ${c}`),
         ...oldLeft.map((a) => `- удален: ${a.relPath}`),
     ];
-    return lines.length ? `=== [ASSETS] Остальные файлы ===\n${lines.join('\n')}` : '';
+    if (!lines.length) return '';
+    return [`=== [ASSETS] Остальные файлы ===\n${lines.join('\n')}`, ...jsonPatches.filter(Boolean)].join('\n\n');
 }
 
 // Генерация полного Diff по всем категориям
@@ -372,7 +407,7 @@ function generateSmartDiff(oldDir, newDir) {
 
             // Случай 2: Появилось совершенно новое окно / сцена / вкладка
             if (!oldFile && newFile) {
-                const preview = newFile.formatted.slice(0, 500000); // Ограничиваем размер нового файла
+                const preview = newFile.formatted.slice(0, MAX_FILE_CHARS); // Ограничиваем размер нового файла
                 patches.push(
                     `=== [${tag}] [NEW FILE] ${newFile.baseName} (${newFile.formatted.length} chars) ===\n` +
                     `+++ new/${newFile.baseName}\n` +

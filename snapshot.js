@@ -8,11 +8,21 @@ const DEFAULT_OUTPUT_DIR = path.join(__dirname, 'legiongame.gg');
 const DEFAULT_AUTH_STATE_FILE = path.join(__dirname, 'auth.json');
 
 // Защита рекурсивного обхода от циклов и неограниченной докачки
-const CRAWL_LIMITS = { maxAssets: 2000, maxTotalBytes: 500 * 1024 * 1024 };
+const CRAWL_LIMITS = { maxAssets: 5000, maxTotalBytes: 500 * 1024 * 1024 };
 const ASSET_REGEX = /["'(`](\/next\/a\/[a-zA-Z0-9_.-]+\.(?:js|css|woff2|png|jpg|webp|svg|json))["')`]/g;
-const SCANNABLE_REGEX = /\.(?:js|css|html)$/i;
+// Имя файла с хэшем сборки без пути ("icon-53Q8AD8O.webp"): игра дописывает /next/a/ во время работы
+const BARE_ASSET_REGEX = /["'`]([a-zA-Z0-9_-]+-[A-Z0-9]{8}\.(?:js|css|woff2|png|jpg|webp|svg|json))["'`]/g;
+const BARE_ASSET_BASE = '/next/a/';
+const SCANNABLE_REGEX = /\.(?:js|css|html|json)$/i;
 
-// Поиск скрытых чанков и шрифтов: в ширину по ссылкам из всех скачанных JS, CSS и HTML, включая докачанные
+function findAssetPaths(content) {
+  return [
+    ...[...content.matchAll(ASSET_REGEX)].map((m) => m[1]),
+    ...[...content.matchAll(BARE_ASSET_REGEX)].map((m) => BARE_ASSET_BASE + m[1]),
+  ];
+}
+
+// Поиск скрытых чанков и шрифтов: в ширину по ссылкам из всех скачанных JS, CSS и HTML, включая докачанные (и JSON)
 async function crawlHiddenAssets(page, { outputDir, targetOrigin, savedUrls, saveAsset, limits = CRAWL_LIMITS }) {
   console.log('\n--- Поиск невызванных чанков и шрифтов в коде ---');
   // Очередь начинается с файлов текущего запуска: остатки прошлых снапшотов в outputDir не сканируются
@@ -34,7 +44,7 @@ async function crawlHiddenAssets(page, { outputDir, targetOrigin, savedUrls, sav
       continue;
     }
 
-    for (const [, relPath] of content.matchAll(ASSET_REGEX)) {
+    for (const relPath of findAssetPaths(content)) {
       if (seen.has(relPath)) continue;
       if (requested >= limits.maxAssets || totalBytes >= limits.maxTotalBytes) {
         limitReached = true;
