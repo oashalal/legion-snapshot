@@ -4,35 +4,11 @@ const path = require('path');
 
 const TARGET_URL = 'https://legiongame.gg/';
 const TARGET_ORIGIN = 'https://legiongame.gg';
-const OUTPUT_DIR = path.join(__dirname, 'legiongame.gg');
-const AUTH_STATE_FILE = path.join(__dirname, 'auth.json');
-
-// Множество для отслеживания уже сохраненных URL
-const savedUrls = new Set();
-
-// Функция сохранения ответа на диск
-function saveAsset(urlStr, buffer) {
-  try {
-    const url = new URL(urlStr);
-    if (url.origin !== TARGET_ORIGIN) return;
-
-    let pathname = url.pathname;
-    if (pathname.endsWith('/')) {
-      pathname += 'index.html';
-    }
-
-    const fullPath = path.join(OUTPUT_DIR, pathname);
-    fs.mkdirSync(path.dirname(fullPath), { recursive: true });
-    fs.writeFileSync(fullPath, buffer);
-    savedUrls.add(url.pathname);
-    console.log(`[OK] ${pathname} (${buffer.length} bytes)`);
-  } catch (err) {
-    console.error(`[ERR] Ошибка сохранения ${urlStr}:`, err.message);
-  }
-}
+const DEFAULT_OUTPUT_DIR = path.join(__dirname, 'legiongame.gg');
+const DEFAULT_AUTH_STATE_FILE = path.join(__dirname, 'auth.json');
 
 // Поиск скрытых чанков и шрифтов внутри уже скачанных JS и CSS файлов
-async function crawlHiddenAssets(page) {
+async function crawlHiddenAssets(page, { outputDir, targetOrigin, savedUrls, saveAsset }) {
   console.log('\n--- Поиск невызванных чанков и шрифтов в коде ---');
   const assetRegex = /["'(`](\/next\/a\/[a-zA-Z0-9_.-]+\.(?:js|css|woff2|png|jpg|webp|svg|json))["')`]/g;
   const discoveredPaths = new Set();
@@ -45,6 +21,7 @@ async function crawlHiddenAssets(page) {
         scanDir(fullPath);
       } else if (entry.name.endsWith('.js') || entry.name.endsWith('.css')) {
         const content = fs.readFileSync(fullPath, 'utf8');
+        assetRegex.lastIndex = 0;
         let match;
         while ((match = assetRegex.exec(content)) !== null) {
           discoveredPaths.add(match[1]);
@@ -53,11 +30,11 @@ async function crawlHiddenAssets(page) {
     }
   }
 
-  scanDir(OUTPUT_DIR);
+  scanDir(outputDir);
 
   for (const relPath of discoveredPaths) {
     if (!savedUrls.has(relPath)) {
-      const fullUrl = TARGET_ORIGIN + relPath;
+      const fullUrl = targetOrigin + relPath;
       console.log(`[FOUND] Докачиваем скрытый ассет: ${relPath}`);
       try {
         // Запрашиваем файл через контекст браузера (с сохранением кук и заголовков)
@@ -73,50 +50,130 @@ async function crawlHiddenAssets(page) {
   }
 }
 
-(async () => {
-  // Если передан флаг --login, запускаем браузер с окном для ручной авторизации
-  const isLoginMode = process.argv.includes('--login');
-
-  const browser = await chromium.launch({ headless: !isLoginMode });
-  const contextOptions = fs.existsSync(AUTH_STATE_FILE) && !isLoginMode
-    ? { storageState: AUTH_STATE_FILE }
-    : {};
-
-  const context = await browser.newContext(contextOptions);
-  const page = await context.newPage();
-
-  if (isLoginMode) {
+async function runLoginMode({
+  targetUrl = TARGET_URL,
+  authStateFile = DEFAULT_AUTH_STATE_FILE,
+} = {}) {
+  const browser = await chromium.launch({ headless: false });
+  try {
+    const context = await browser.newContext();
+    const page = await context.newPage();
     console.log('Откроется окно браузера. Авторизуйтесь на сайте, затем нажмите Enter в терминале...');
-    await page.goto(TARGET_URL);
+    await page.goto(targetUrl);
     await new Promise((resolve) => process.stdin.once('data', resolve));
-    await context.storageState({ path: AUTH_STATE_FILE });
-    console.log(`Сессия сохранена в ${AUTH_STATE_FILE}`);
+    await context.storageState({ path: authStateFile });
+    console.log(`Сессия сохранена в ${authStateFile}`);
+  } finally {
     await browser.close();
-    return;
+  }
+}
+
+async function takeSnapshot({
+  outputDir = DEFAULT_OUTPUT_DIR,
+  targetUrl = TARGET_URL,
+  targetOrigin = TARGET_ORIGIN,
+  authStateFile = DEFAULT_AUTH_STATE_FILE,
+  waitAfterLoadMs = 3000,
+} = {}) {
+  const savedUrls = new Set();
+  const pendingSaves = new Set();
+
+  function saveAsset(urlStr, buffer) {
+    try {
+      const url = new URL(urlStr);
+      if (url.origin !== targetOrigin) return;
+
+      let pathname = url.pathname;
+      if (pathname.endsWith('/')) {
+        pathname += 'index.html';
+      }
+
+      const fullPath = path.join(outputDir, pathname);
+      fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+      fs.writeFileSync(fullPath, buffer);
+      savedUrls.add(url.pathname);
+      console.log(`[OK] ${pathname} (${buffer.length} bytes)`);
+    } catch (err) {
+      console.error(`[ERR] Ошибка сохранения ${urlStr}:`, err.message);
+    }
   }
 
-  // Перехватываем все сетевые ответы
-  page.on('response', async (response) => {
-    const url = response.url();
-    if (url.startsWith(TARGET_ORIGIN) && response.status() === 200) {
-      try {
-        const buffer = await response.body();
-        saveAsset(url, buffer);
-      } catch (e) {
-        // Игнорируем ответы без тела (preflight/redirects)
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const contextOptions = fs.existsSync(authStateFile)
+      ? { storageState: authStateFile }
+      : {};
+
+    const context = await browser.newContext(contextOptions);
+    const page = await context.newPage();
+
+    // Перехватываем все сетевые ответы
+    page.on('response', (response) => {
+      const url = response.url();
+      if (url.startsWith(targetOrigin) && response.status() === 200) {
+        const task = (async () => {
+          try {
+            const buffer = await response.body();
+            saveAsset(url, buffer);
+          } catch (e) {
+            // Игнорируем ответы без тела (preflight/redirects)
+          }
+        })();
+        pendingSaves.add(task);
+        task.finally(() => pendingSaves.delete(task));
       }
+    });
+
+    console.log(`Загрузка ${targetUrl}...`);
+    const mainResponse = await page.goto(targetUrl, { waitUntil: 'networkidle', timeout: 60000 });
+    if (!mainResponse || !mainResponse.ok()) {
+      throw new Error(`Не удалось загрузить ${targetUrl}: HTTP ${mainResponse ? mainResponse.status() : 'no response'}`);
     }
+
+    // Небольшая пауза для инициализации WebGL/Canvas и отложенных скриптов
+    await page.waitForTimeout(waitAfterLoadMs);
+
+    await Promise.allSettled([...pendingSaves]);
+
+    // Докачиваем чанки и шрифты, упоминаемые в коде, но не загруженные при старте
+    await crawlHiddenAssets(page, { outputDir, targetOrigin, savedUrls, saveAsset });
+
+    if (savedUrls.size === 0) {
+      throw new Error('Не сохранено ни одного файла снапшота');
+    }
+
+    console.log(`\nГотово! Всего сохранено файлов: ${savedUrls.size}`);
+    return { savedCount: savedUrls.size, outputDir };
+  } finally {
+    await browser.close();
+  }
+}
+
+module.exports = {
+  TARGET_URL,
+  TARGET_ORIGIN,
+  DEFAULT_OUTPUT_DIR,
+  DEFAULT_AUTH_STATE_FILE,
+  takeSnapshot,
+  runLoginMode,
+};
+
+if (require.main === module) {
+  (async () => {
+    const args = process.argv.slice(2);
+    if (args.includes('--login')) {
+      await runLoginMode();
+      return;
+    }
+
+    const outIdx = args.indexOf('--out');
+    const outputDir = outIdx !== -1 && args[outIdx + 1]
+      ? path.resolve(args[outIdx + 1])
+      : DEFAULT_OUTPUT_DIR;
+
+    await takeSnapshot({ outputDir });
+  })().catch((err) => {
+    console.error('[FATAL]', err);
+    process.exit(1);
   });
-
-  console.log(`Загрузка ${TARGET_URL}...`);
-  await page.goto(TARGET_URL, { waitUntil: 'networkidle', timeout: 60000 });
-
-  // Небольшая пауза для инициализации WebGL/Canvas и отложенных скриптов
-  await page.waitForTimeout(3000);
-
-  // Докачиваем чанки и шрифты, упоминаемые в коде, но не загруженные при старте
-  await crawlHiddenAssets(page);
-
-  await browser.close();
-  console.log(`\nГотово! Всего сохранено файлов: ${savedUrls.size}`);
-})();
+}

@@ -1,0 +1,1 @@
+import{c as i,e as r,g as u}from"/next/a/chunk-EM2DSG5S.js";i();r();u();function d(o){return new Promise(e=>{setTimeout(e,o)})}function l(o){let e,n=()=>{};return{p:new Promise(t=>{n=t,e=setTimeout(()=>{t(!0)},o)}),cancel:()=>{clearTimeout(e),n(!1)}}}export{d as a,l as b};

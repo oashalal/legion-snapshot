@@ -4,6 +4,9 @@
   "description": "",
   "main": "index.js",
   "scripts": {
+    "snapshot": "node snapshot.js",
+    "login": "node snapshot.js --login",
+    "watch": "node watch.js",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "keywords": [],
@@ -11,6 +14,9 @@
   "license": "ISC",
   "type": "commonjs",
   "dependencies": {
+    "diff": "^9.0.0",
+    "js-beautify": "^2.0.3",
+    "openai": "^7.74.0",
     "playwright": "^1.66.0"
   }
 }
