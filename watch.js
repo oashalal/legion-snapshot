@@ -5,6 +5,7 @@ const {
   DEFAULT_OUTPUT_DIR,
   DEFAULT_AUTH_STATE_FILE,
   takeSnapshot,
+  parseConcurrency,
 } = require('./snapshot');
 
 const SNAPSHOTS_DIR = path.join(__dirname, 'snapshots');
@@ -27,6 +28,7 @@ function printHelp() {
 Опции:
   -i, --interval <n>   Интервал проверки версии в минутах (по умолчанию: ${DEFAULT_INTERVAL_MINUTES}, или переменная CHECK_INTERVAL_MINUTES)
   --init               Скачать начальный снапшот при первом запуске (если ещё нет сохранённого состояния)
+  -c, --concurrency <n>  Число одновременных загрузок (по умолчанию: 8, или переменная DOWNLOAD_CONCURRENCY)
   --once               Выполнить одну проверку и выйти
   -h, --help           Показать эту справку
 
@@ -41,6 +43,7 @@ function parseArgs(argv) {
   let init = false;
   let once = false;
   let help = false;
+  let concurrency;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -56,6 +59,14 @@ function parseArgs(argv) {
         throw new Error(`Флаг ${arg} требует числового значения`);
       }
       intervalMinutes = Number(next);
+    } else if (arg === '-c' || arg === '--concurrency') {
+      const next = argv[++i];
+      if (next === undefined) {
+        throw new Error(`Флаг ${arg} требует числового значения`);
+      }
+      concurrency = next;
+    } else if (arg.startsWith('--concurrency=')) {
+      concurrency = arg.slice('--concurrency='.length);
     } else if (arg.startsWith('--interval=')) {
       intervalMinutes = Number(arg.slice('--interval='.length));
     } else if (!arg.startsWith('-') && intervalMinutes === null) {
@@ -77,7 +88,7 @@ function parseArgs(argv) {
     throw new Error(`Интервал должен быть положительным числом минут, получено: ${intervalMinutes}`);
   }
 
-  return { intervalMinutes, init, once, help };
+  return { intervalMinutes, init, once, help, concurrency: parseConcurrency(concurrency) };
 }
 
 function extractLegionVersion(html) {
@@ -205,13 +216,13 @@ function getUniqueSnapshotDir(version) {
   return candidate;
 }
 
-async function downloadSnapshotForVersion(version) {
+async function downloadSnapshotForVersion(version, concurrency) {
   fs.mkdirSync(SNAPSHOTS_DIR, { recursive: true });
   const tempDir = path.join(SNAPSHOTS_DIR, `.tmp-${Date.now()}-${process.pid}`);
   const finalDir = getUniqueSnapshotDir(version);
 
   try {
-    const result = await takeSnapshot({ outputDir: tempDir });
+    const result = await takeSnapshot({ outputDir: tempDir, concurrency });
     fs.renameSync(tempDir, finalDir);
     log(`Снапшот версии ${version} сохранён в ${path.relative(__dirname, finalDir)} (файлов: ${result.savedCount})`);
     return {
@@ -227,7 +238,7 @@ async function downloadSnapshotForVersion(version) {
 }
 
 async function main() {
-  const { intervalMinutes, init, once, help } = parseArgs(process.argv.slice(2));
+  const { intervalMinutes, init, once, help, concurrency } = parseArgs(process.argv.slice(2));
   if (help) {
     printHelp();
     return;
@@ -263,7 +274,7 @@ async function main() {
 
         if (init) {
           log(`Флаг --init: скачиваем начальный снапшот (${currentVersion})...`);
-          const { snapshotDir, savedCount } = await downloadSnapshotForVersion(currentVersion);
+          const { snapshotDir, savedCount } = await downloadSnapshotForVersion(currentVersion, concurrency);
           newState.lastSnapshotDir = snapshotDir;
           newState.history.push({
             previousVersion: null,
@@ -290,7 +301,7 @@ async function main() {
           log(`Обнаружено изменение версии: ${previousVersion} -> ${currentVersion}. Начинаем скачивание снапшота...`);
         }
 
-        const { snapshotDir, savedCount } = await downloadSnapshotForVersion(currentVersion);
+        const { snapshotDir, savedCount } = await downloadSnapshotForVersion(currentVersion, concurrency);
         const nowIso = new Date().toISOString();
 
         const history = Array.isArray(state.history) ? state.history : [];
