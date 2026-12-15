@@ -3,7 +3,7 @@ const assert = require('node:assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { generateSmartDiff, parseVersion, matchModules, diffAssets } = require('../generate-changelog');
+const { generateSmartDiff, parseVersion, matchModules, diffAssets, buildDiffPlan } = require('../generate-changelog');
 const { crawlHiddenAssets, parseConcurrency } = require('../snapshot');
 
 const EXAMPLE = path.join(__dirname, '..', 'snapshot-example');
@@ -124,6 +124,84 @@ test('маленький чанк с измененной строкой и пе
     const a = tree(t, { 'chunk-AAAAAAAA.js': 'var a=e=>e.title+"Награда";export{a as x};' });
     const b = tree(t, { 'chunk-BBBBBBBB.js': 'var q=n=>n.title+"Приз";export{q as x};' });
     assert.deepStrictEqual(pairNames(a, b), { 'chunk-AAAAAAAA.js': 'chunk-BBBBBBBB.js' });
+});
+
+test('альфа-нормализация убирает diff только из-за переименования локальных идентификаторов', (t) => {
+    const a = tree(t, { 'chunk-AAAAAAAA.js': 'const a=e=>e.title;console.log(a);' });
+    const b = tree(t, { 'chunk-BBBBBBBB.js': 'const result=item=>item.title;console.log(result);' });
+    assert.strictEqual(generateSmartDiff(a, b), '');
+});
+
+test('экспортируемые имена и имена свойств остаются частью diff', (t) => {
+    const a = tree(t, { 'site-AAAAAAAA.js': 'export const value=1;const a=e=>e.title;console.log(a);' });
+    const b = tree(t, { 'site-BBBBBBBB.js': 'export const result=1;const q=n=>n.label;console.log(q);' });
+    const diff = generateSmartDiff(a, b);
+    assert.match(diff, /value/);
+    assert.match(diff, /result/);
+    assert.match(diff, /title/);
+    assert.match(diff, /label/);
+});
+
+test('альфа-нормализованный diff сохраняет реальные изменения свойств и исходные строки', (t) => {
+    const a = tree(t, { 'window-AAAAAAAA.js': 'const a=e=>e.title;console.log(a);' });
+    const b = tree(t, { 'window-BBBBBBBB.js': 'const result=item=>item.label;console.log(result);' });
+    const diff = generateSmartDiff(a, b);
+    assert.match(diff, /e\.title/);
+    assert.match(diff, /item\.label/);
+    assert.doesNotMatch(diff, /\$id|v1/);
+});
+
+test('в контексте diff печатаются строки новой версии, а unified patch применим', (t) => {
+    const a = tree(t, { 'window-AAAAAAAA.js': 'const a=1;console.log(a);' });
+    const b = tree(t, { 'window-BBBBBBBB.js': 'const result=2;console.log(result);' });
+    const diff = generateSmartDiff(a, b);
+    assert.match(diff, /console\.log\(result\)/);
+    assert.doesNotMatch(diff, /console\.log\(a\)/);
+});
+
+test('альфа-нормализация сохраняет исходные ключи shorthand-объекта', (t) => {
+    const a = tree(t, { 'tab-AAAAAAAA.js': 'const a=e=>({a});console.log(a);' });
+    const b = tree(t, { 'tab-BBBBBBBB.js': 'const result=item=>({result});console.log(result);' });
+    const diff = generateSmartDiff(a, b);
+    assert.match(diff, /-  a/);
+    assert.match(diff, /\+  result/);
+});
+
+test('хэшированные ассеты группируются вместо передачи сотен строк по одному файлу', (t) => {
+    const before = Object.fromEntries(Array.from({ length: 12 }, (_, index) => [`icon-${String(index).padStart(8, '0')}.webp`, 'old']));
+    const after = Object.fromEntries(Array.from({ length: 12 }, (_, index) => [`icon-${String(index + 20).padStart(8, '0')}.webp`, 'new']));
+    const a = tree(t, before);
+    const b = tree(t, after);
+    const diff = diffAssets(a, b);
+    assert.match(diff, /изменено 12 файлов группы icon-\*/);
+    assert.match(diff, /например: icon-00000000\.webp/);
+    assert.doesNotMatch(diff, /\n\* изменен: icon-00000000/);
+});
+
+test('секции diff имеют стабильный приоритет, а чанки идут последними', (t) => {
+    const a = tree(t, {});
+    const b = tree(t, {
+        'chunk-AAAAAAAA.js': 'export const changed=true;',
+        'site-AAAAAAAA.js': 'export const changed=true;',
+        'tab-AAAAAAAA.js': 'export const changed=true;',
+        'window-AAAAAAAA.js': 'export const changed=true;',
+    });
+    const sections = buildDiffPlan(a, b).map((section) => section.section);
+    assert.deepStrictEqual(sections, ['window', 'tab', 'site', 'chunk']);
+});
+
+test('хэшированные файлы с произвольными префиксами нормализуются при сравнении', (t) => {
+    const a = tree(t, { 'custom-AAAAAAAA.js': 'const a=e=>e.title;console.log(a);' });
+    const b = tree(t, { 'custom-BBBBBBBB.js': 'const result=item=>item.title;console.log(result);' });
+    assert.strictEqual(generateSmartDiff(a, b), '');
+});
+
+test('совпадение пропертей и локальной переменной не скрывает изменение свойства', (t) => {
+    const a = tree(t, { 'scene-AAAAAAAA.js': 'const e={e:1};console.log(e.e);' });
+    const b = tree(t, { 'scene-BBBBBBBB.js': 'const n={n:2};console.log(n.n);' });
+    const diff = generateSmartDiff(a, b);
+    assert.match(diff, /-  e: 1/);
+    assert.match(diff, /\+  n: 2/);
 });
 
 test('одинаковые по коду чанки различаются по тому, кто их импортирует', (t) => {

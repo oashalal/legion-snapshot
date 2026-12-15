@@ -3,7 +3,7 @@ const path = require('path');
 const crypto = require('crypto');
 const acorn = require('acorn');
 const beautify = require('js-beautify');
-const { createTwoFilesPatch } = require('diff');
+const { createTwoFilesPatch, diffArrays } = require('diff');
 const OpenAI = require('openai');
 
 // === КОНФИГУРАЦИЯ API ===
@@ -17,12 +17,25 @@ const openai = new OpenAI({
 });
 
 const MAX_FILE_CHARS = 500000; // предел на содержимое одного нового файла или JSON
+const CHUNK_FILE_CHARS = 12000;
+const BUNDLE_DIFF_CHARS = 30000;
+const SECTION_CHAR_LIMITS = {
+    assets: 100000,
+    window: 100000,
+    tab: 80000,
+    scene: 80000,
+    pop: 50000,
+    landing: 60000,
+    site: 100000,
+    other: 30000,
+    chunk: 80000,
+};
 const CODE_FILE_REGEX = /\.(js|css|html)$/i;
 
 // Поддерживаемые семантические префиксы бандлов (esbuild / Bun)
 const BUNDLE_PREFIXES = ['window', 'tab', 'scene', 'pop', 'landing', 'site', 'chunk'];
 const PREFIX_REGEX = new RegExp(`^(${BUNDLE_PREFIXES.join('|')})-[A-Z0-9]{6,12}\\.(js|css)$`, 'i');
-const INLINE_HASH_REGEX = new RegExp(`\\b(${BUNDLE_PREFIXES.join('|')})-[A-Z0-9]{6,12}\\.(js|css)\\b`, 'gi');
+const INLINE_HASH_REGEX = /\b([A-Za-z][A-Za-z0-9_-]*?)-[A-Z0-9]{6,12}\.(js|css)\b/gi;
 
 // === СИСТЕМНЫЙ ПРОМПТ С УЧЕТОМ СТРУКТУРЫ МОДУЛЕЙ ===
 const SYSTEM_PROMPT = `
@@ -153,8 +166,8 @@ function formatAndNormalize(filePath) {
     let content = fs.readFileSync(filePath, 'utf8');
     if (!content.trim()) return '';
 
-    // Заменяем все упоминания хэшированных файлов (window-XXXX.js -> window-HASH.js и т.д.)
-    content = content.replace(INLINE_HASH_REGEX, (_, prefix, ext) => `${prefix.toLowerCase()}-HASH.${ext.toLowerCase()}`);
+    // Сборочный хэш может стоять после любого имени бандла, а не только известных префиксов.
+    content = content.replace(INLINE_HASH_REGEX, (_, name, ext) => `${name}-HASH.${ext.toLowerCase()}`);
 
     const ext = path.extname(filePath).toLowerCase();
     const opts = { indent_size: 2, preserve_newlines: false };
@@ -163,6 +176,359 @@ function formatAndNormalize(filePath) {
     if (ext === '.css') return beautify.css(content, opts);
     if (ext === '.html') return beautify.html(content, opts);
     return content;
+}
+
+// Сводим локальные имена к v1, v2… в порядке появления, сохраняя свойства и глобальные имена.
+function normalizeIdentifiers(code, ext) {
+    if (ext !== '.js') return code;
+
+    const replacements = [];
+    const names = new Map();
+    try {
+        const protectedRanges = new Set();
+        const localNames = new Set();
+        const exportedNames = new Set();
+        const specialRanges = new Map();
+        const mark = (identifier) => protectedRanges.add(`${identifier.start}:${identifier.end}`);
+        const addPatternNames = (pattern, target) => {
+            if (!pattern) return;
+            if (pattern.type === 'Identifier') target.add(pattern.name);
+            else if (pattern.type === 'RestElement') addPatternNames(pattern.argument, target);
+            else if (pattern.type === 'AssignmentPattern') addPatternNames(pattern.left, target);
+            else if (pattern.type === 'ArrayPattern') pattern.elements.forEach((item) => addPatternNames(item, target));
+            else if (pattern.type === 'ObjectPattern') {
+                for (const property of pattern.properties) {
+                    addPatternNames(property.type === 'RestElement' ? property.argument : property.value, target);
+                }
+            }
+        };
+        const special = (identifier, kind, value) => specialRanges.set(
+            `${identifier.start}:${identifier.end}`,
+            { kind, value }
+        );
+        const ast = acorn.parse(code, { ecmaVersion: 'latest', sourceType: 'module' });
+        const visit = (node, parent) => {
+            if (!node || typeof node !== 'object') return;
+            if (node.type === 'VariableDeclarator') addPatternNames(node.id, localNames);
+                if (node.type === 'FunctionDeclaration' || node.type === 'FunctionExpression') {
+                    if (node.id) localNames.add(node.id.name);
+                    node.params.forEach((param) => addPatternNames(param, localNames));
+                }
+                if (node.type === 'ArrowFunctionExpression') {
+                    node.params.forEach((param) => addPatternNames(param, localNames));
+                }
+                if (node.type === 'MethodDefinition' && node.value) {
+                    node.value.params.forEach((param) => addPatternNames(param, localNames));
+                }
+                if (node.type === 'Property' && node.method && node.value) {
+                    node.value.params.forEach((param) => addPatternNames(param, localNames));
+                }
+            if (node.type === 'ClassDeclaration' || node.type === 'ClassExpression') {
+                if (node.id) localNames.add(node.id.name);
+            }
+            if (node.type === 'CatchClause') addPatternNames(node.param, localNames);
+            if (node.type === 'ImportDefaultSpecifier' || node.type === 'ImportNamespaceSpecifier'
+                || node.type === 'ImportSpecifier') localNames.add(node.local.name);
+            if (node.type === 'AssignmentPattern') addPatternNames(node.left, localNames);
+            if (node.type === 'RestElement') addPatternNames(node.argument, localNames);
+            if (node.type === 'Identifier' && parent) {
+                if ((parent.type === 'MemberExpression' && parent.property === node && !parent.computed)
+                    || (parent.type === 'Property' && parent.key === node && !parent.computed && !parent.shorthand)
+                    || (parent.type === 'MethodDefinition' && parent.key === node && !parent.computed)
+                    || (parent.type === 'LabeledStatement' && parent.label === node)
+                    || ((parent.type === 'BreakStatement' || parent.type === 'ContinueStatement') && parent.label === node)
+                    || (parent.type === 'MetaProperty')
+                    || (parent.type === 'ImportSpecifier' && parent.imported === node)
+                    || (parent.type === 'ExportSpecifier' && parent.exported === node)) {
+                    mark(node);
+                }
+                if (parent.type === 'Property' && parent.shorthand && parent.value === node) {
+                    special(node, 'property', node.name);
+                } else if (parent.type === 'ImportSpecifier' && parent.local === node) {
+                    special(node, 'import', parent.imported.name);
+                } else if (parent.type === 'ExportSpecifier' && parent.local === node
+                    && parent.exported.name === node.name) {
+                    special(node, 'export', parent.exported.name);
+                }
+            }
+            for (const [key, value] of Object.entries(node)) {
+                if (key === 'parent' || key === 'start' || key === 'end' || key === 'loc') continue;
+                if (Array.isArray(value)) {
+                    for (const child of value) visit(child, node);
+                } else if (value && typeof value === 'object') {
+                    visit(value, node);
+                }
+            }
+        };
+        visit(ast, null);
+        for (const statement of ast.body) {
+            if (statement.type !== 'ExportNamedDeclaration' || !statement.declaration) continue;
+            const declaration = statement.declaration;
+            if (declaration.id) exportedNames.add(declaration.id.name);
+            if (declaration.type === 'VariableDeclaration') {
+                for (const declarator of declaration.declarations) addPatternNames(declarator.id, exportedNames);
+            }
+        }
+
+        const tokens = [...acorn.tokenizer(code, { ecmaVersion: 'latest', sourceType: 'module' })];
+        for (let i = 0; i < tokens.length; i++) {
+            const token = tokens[i];
+            if (token.type.label !== 'name') continue;
+
+            const range = `${token.start}:${token.end}`;
+            const specialRange = specialRanges.get(range);
+            if (!specialRange && (protectedRanges.has(range) || !localNames.has(token.value)
+                || exportedNames.has(token.value))) continue;
+            if (!names.has(token.value)) names.set(token.value, `v${names.size + 1}`);
+            const normalized = names.get(token.value);
+            const value = specialRange
+                ? specialRange.kind === 'property'
+                    ? `${specialRange.value}: ${normalized}`
+                    : specialRange.kind === 'import'
+                        ? `${specialRange.value} as ${normalized}`
+                        : `${normalized} as ${specialRange.value}`
+                : normalized;
+            replacements.push({ start: token.start, end: token.end, value });
+        }
+    } catch {
+        return code;
+    }
+
+    let result = '';
+    let offset = 0;
+    for (const replacement of replacements) {
+        result += code.slice(offset, replacement.start) + replacement.value;
+        offset = replacement.end;
+    }
+    return result + code.slice(offset);
+}
+
+function createAlphaNormalizedPatch(oldFile, newFile) {
+    const oldLines = oldFile.formatted.split('\n');
+    const newLines = newFile.formatted.split('\n');
+    const ext = path.extname(newFile.baseName).toLowerCase();
+    const oldComparable = normalizeIdentifiers(oldFile.formatted, ext).split('\n');
+    const newComparable = normalizeIdentifiers(newFile.formatted, ext).split('\n');
+    const changes = diffArrays(oldComparable, newComparable);
+    if (!changes.some((part) => part.added || part.removed)) return '';
+
+    const rows = [];
+    let oldIndex = 0;
+    let newIndex = 0;
+    for (const part of changes) {
+        const count = part.value.length;
+        if (part.added) {
+            for (const line of newLines.slice(newIndex, newIndex + count)) {
+                rows.push({ type: '+', line, newLine: newIndex + 1 });
+                newIndex++;
+            }
+        } else if (part.removed) {
+            for (const line of oldLines.slice(oldIndex, oldIndex + count)) {
+                rows.push({ type: '-', line, oldLine: oldIndex + 1 });
+                oldIndex++;
+            }
+        } else {
+            for (let i = 0; i < count; i++) {
+                rows.push({ type: ' ', line: newLines[newIndex], oldLine: oldIndex + 1, newLine: newIndex + 1 });
+                oldIndex++;
+                newIndex++;
+            }
+        }
+    }
+
+    const context = 3;
+    const changedRows = rows.flatMap((row, index) => row.type === ' ' ? [] : [index]);
+    const hunks = [];
+    for (const index of changedRows) {
+        const start = Math.max(0, index - context);
+        const end = Math.min(rows.length, index + context + 1);
+        const previous = hunks[hunks.length - 1];
+        if (previous && start <= previous.end) previous.end = end;
+        else hunks.push({ start, end });
+    }
+
+    const output = [`--- old/${oldFile.baseName}`, `+++ new/${newFile.baseName}`];
+    for (const hunk of hunks) {
+        const selected = rows.slice(hunk.start, hunk.end);
+        const oldCount = selected.filter((row) => row.type !== '+').length;
+        const newCount = selected.filter((row) => row.type !== '-').length;
+        const firstOld = selected.find((row) => row.oldLine !== undefined)?.oldLine;
+        const firstNew = selected.find((row) => row.newLine !== undefined)?.newLine;
+        const oldStart = firstOld ?? 0;
+        const newStart = firstNew ?? 0;
+        output.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`);
+        for (const row of selected) output.push(`${row.type}${row.line}`);
+    }
+    return output.join('\n');
+}
+
+const DIFF_SECTION_ORDER = ['assets', 'window', 'tab', 'scene', 'pop', 'landing', 'site', 'other', 'chunk'];
+const GENERIC_HASHED_FILE_REGEX = /^(.+)-[A-Z0-9]{6,12}\.(js|css)$/i;
+
+function splitText(text, maxChars, splitLines = true) {
+    if (!splitLines) {
+        const chunks = [];
+        for (let offset = 0; offset < text.length; offset += maxChars) {
+            chunks.push(text.slice(offset, offset + maxChars));
+        }
+        return chunks;
+    }
+
+    const chunks = [];
+    let current = [];
+    let length = 0;
+    for (const line of text.split('\n')) {
+        if (current.length && length + line.length + 1 > maxChars) {
+            chunks.push(current.join('\n'));
+            current = [];
+            length = 0;
+        }
+        if (line.length > maxChars) {
+            const marker = '\n... [строка сокращена] ...';
+            current.push(`${line.slice(0, maxChars - marker.length)}${marker}`);
+            chunks.push(current.join('\n'));
+            current = [];
+            length = 0;
+            continue;
+        }
+        current.push(line);
+        length += line.length + 1;
+    }
+    if (current.length) chunks.push(current.join('\n'));
+    return chunks;
+}
+
+function buildDiffPlan(oldDir, newDir) {
+    const oldCats = parseVersion(oldDir);
+    const newCats = parseVersion(newDir);
+    const parts = [];
+
+    const assetList = diffAssets(oldDir, newDir);
+    if (assetList) {
+        const assetParts = assetList.split('\n\n');
+        for (const text of assetParts) {
+            const jsonFile = text.match(/^=== \[JSON\] .*?([^/ ]+\.json) ===/m)?.[1];
+            const chunks = splitText(text, BUNDLE_DIFF_CHARS);
+            chunks.forEach((chunk, index) => parts.push({
+                section: 'assets',
+                label: jsonFile || (chunks.length > 1 ? `Ассеты ${index + 1}/${chunks.length}` : 'Ассеты'),
+                text: chunk,
+            }));
+        }
+    }
+
+    const matched = matchModules(oldCats, newCats);
+    const matchedNew = new Set(matched.values());
+    const categories = new Set([...oldCats.keys(), ...newCats.keys()]);
+    const categoryOrder = [...categories].sort((a, b) => {
+        const sectionA = a.split('_')[0].toLowerCase();
+        const sectionB = b.split('_')[0].toLowerCase();
+        const rankA = DIFF_SECTION_ORDER.indexOf(sectionA);
+        const rankB = DIFF_SECTION_ORDER.indexOf(sectionB);
+        return (rankA < 0 ? DIFF_SECTION_ORDER.indexOf('other') : rankA)
+            - (rankB < 0 ? DIFF_SECTION_ORDER.indexOf('other') : rankB) || a.localeCompare(b);
+    });
+
+    for (const cat of categoryOrder) {
+        const oldList = [...(oldCats.get(cat) || [])].sort((a, b) => a.relPath.localeCompare(b.relPath));
+        const newList = [...(newCats.get(cat) || [])].sort((a, b) => a.relPath.localeCompare(b.relPath));
+        const sectionName = cat.split('_')[0].toLowerCase();
+        const section = DIFF_SECTION_ORDER.includes(sectionName) ? sectionName : 'other';
+        const tag = section === 'other' ? 'STATIC' : section.toUpperCase();
+        const pairs = [
+            ...oldList.map((oldFile) => ({ oldFile, newFile: matched.get(oldFile) || null })),
+            ...newList.filter((newFile) => !matchedNew.has(newFile)).map((newFile) => ({ oldFile: null, newFile })),
+        ];
+
+        for (const { oldFile, newFile } of pairs) {
+            let text;
+            if (oldFile && newFile) {
+                const patch = createAlphaNormalizedPatch(oldFile, newFile);
+                if (!patch) continue;
+                text = `=== [${tag}] ${oldFile.baseName} -> ${newFile.baseName} ===\n${patch}`;
+            } else if (!oldFile && newFile) {
+                const fileLimit = section === 'chunk' ? CHUNK_FILE_CHARS : MAX_FILE_CHARS;
+                const preview = newFile.formatted.slice(0, fileLimit);
+                const omitted = newFile.formatted.length > preview.length
+                    ? `\n... [файл сокращен: ${newFile.formatted.length - preview.length} символов] ...`
+                    : '';
+                text = `=== [${tag}] [NEW FILE] ${newFile.baseName} (${newFile.formatted.length} chars) ===\n`
+                    + `+++ new/${newFile.baseName}\n`
+                    + preview.split('\n').map((line) => `+ ${line}`).join('\n')
+                    + omitted;
+            } else if (oldFile && !newFile) {
+                text = `=== [${tag}] [DELETED FILE] ${oldFile.baseName} ===\n--- old/${oldFile.baseName} (удален из сборки)`;
+            }
+
+            const fileLimit = section === 'chunk' ? CHUNK_FILE_CHARS : BUNDLE_DIFF_CHARS;
+            if (text.length > fileLimit) {
+                const marker = `\n... [${section} сокращен до ${fileLimit} символов на файл] ...`;
+                text = `${text.slice(0, Math.max(0, fileLimit - marker.length)).trimEnd()}${marker}`;
+            }
+            parts.push({ section, label: newFile?.baseName || oldFile.baseName, text });
+        }
+    }
+
+    const grouped = new Map();
+    for (const part of parts) {
+        if (!grouped.has(part.section)) grouped.set(part.section, []);
+        grouped.get(part.section).push(part);
+    }
+
+    const sections = [];
+    for (const section of DIFF_SECTION_ORDER) {
+        const sectionParts = grouped.get(section);
+        if (!sectionParts?.length) continue;
+        const limit = SECTION_CHAR_LIMITS[section] || SECTION_CHAR_LIMITS.other;
+        const units = [];
+        let used = 0;
+        let truncated = false;
+        for (const part of sectionParts) {
+            const separator = units.length ? '\n\n' : '';
+            const remaining = limit - used - separator.length;
+            if (remaining <= 128) {
+                truncated = true;
+                break;
+            }
+            if (part.text.length <= remaining) {
+                units.push(part);
+                used += separator.length + part.text.length;
+                continue;
+            }
+
+            const marker = `\n... [секция ${section} сокращена; остальные файлы опущены] ...`;
+            units.push({ ...part, text: `${part.text.slice(0, remaining - marker.length).trimEnd()}${marker}` });
+            truncated = true;
+            break;
+        }
+        if (truncated && units.length && !units[units.length - 1].text.includes(`[секция ${section} сокращена`)) {
+            const marker = `... [опущено ${sectionParts.length - units.length} файлов секции ${section}] ...`;
+            const last = units[units.length - 1];
+            const markerWithNewline = `\n${marker}`;
+            if (limit - used >= markerWithNewline.length) last.text += markerWithNewline;
+        }
+        const text = units.map((part) => part.text).join('\n\n');
+        sections.push({
+            section,
+            text,
+            // Map этап работает по каждому бандлу, используя его индивидуальный лимит.
+            units: sectionParts,
+        });
+    }
+    return sections;
+}
+
+function assertDiffPlanInvariants(sections) {
+    const ranks = sections.map(({ section }) => DIFF_SECTION_ORDER.indexOf(section));
+    if (ranks.some((rank, index) => index > 0 && rank < ranks[index - 1])) {
+        throw new Error('Внутренняя ошибка: секции diff отсортированы неверно.');
+    }
+    for (const { section, text } of sections) {
+        const limit = SECTION_CHAR_LIMITS[section] || SECTION_CHAR_LIMITS.other;
+        if (text.length > limit) {
+            throw new Error(`Внутренняя ошибка: diff секции ${section} превышает лимит ${limit}.`);
+        }
+    }
 }
 
 // Разбор структуры файлов версии по категориям (window, tab, scene, pop, landing, site, chunk, other)
@@ -184,7 +550,10 @@ function parseVersion(rootDir) {
         if (match) {
             category = `${match[1].toLowerCase()}_${match[2].toLowerCase()}`; // например: window_js, site_css
         } else {
-            category = `static_${relPath}`; // например: static_index.html
+            const hashedFile = baseName.match(GENERIC_HASHED_FILE_REGEX);
+            category = hashedFile
+                ? `static_hash_${path.posix.join(path.posix.dirname(relPath), `${hashedFile[1]}.${hashedFile[2]}`).toLowerCase()}`
+                : `static_${relPath}`; // например: static_index.html
         }
 
         if (!categories.has(category)) {
@@ -308,7 +677,7 @@ function collectAssets(rootDir) {
                 assets.push({
                     relPath,
                     // Имя без хэша сборки: crowd-TND3XJXQ.webp -> crowd.webp
-                    key: relPath.replace(/-[A-Z0-9]{8}(?=\.[A-Za-z0-9]+$)/, ''),
+                    key: relPath.replace(/-[A-Z0-9]{6,12}(?=\.[A-Za-z0-9]+$)/i, ''),
                     hash: crypto.createHash('sha256').update(fs.readFileSync(fullPath)).digest('hex'),
                 });
             }
@@ -337,7 +706,63 @@ function jsonPatch(oldPath, newPath, oldName, newName) {
     const after = normalizeJson(newPath);
     if (before === after) return '';
     const patch = createTwoFilesPatch(oldName, newName, before, after, '', '', { context: 3 });
-    return `=== [JSON] ${oldPath ? `${oldName} -> ` : '[NEW FILE] '}${newName} ===\n${patch.slice(0, MAX_FILE_CHARS)}`;
+    const limit = 12000;
+    const marker = `\n... [JSON diff сокращен до ${limit} символов] ...`;
+    const limitedPatch = patch.length > limit
+        ? `${patch.slice(0, limit - marker.length).trimEnd()}${marker}`
+        : patch;
+    return `=== [JSON] ${oldPath ? `${oldName} -> ` : '[NEW FILE] '}${newName} ===\n${limitedPatch}`;
+}
+
+function summarizeAssetLines(lines) {
+    const groups = new Map();
+    const groupPrefix = (file) => {
+        const baseName = path.posix.basename(file.split(' -> ')[0]);
+        const match = baseName.match(/-(?:[A-Z0-9]{6,12})(\.[A-Za-z0-9]+)$/i);
+        return match ? baseName.slice(0, match.index) : baseName;
+    };
+    for (const line of lines) {
+        const match = line.match(/^([+*-]) (?:добавлен|удален|изменен): (.+)$/);
+        if (!match) continue;
+        const [, operation, file] = match;
+        const prefix = groupPrefix(file);
+        if (prefix === path.posix.basename(file.split(' -> ')[0])) continue;
+        const key = `${operation}:${prefix.toLowerCase()}`;
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push({ line, file, operation, prefix });
+    }
+
+    const summarized = new Set();
+    const summaries = new Map();
+    for (const [key, entries] of groups) {
+        if (entries.length < 10) continue;
+        const { operation, prefix } = entries[0];
+        const verb = operation === '+' ? 'добавлено' : operation === '-' ? 'удалено' : 'изменено';
+        const examples = entries.slice(0, 3).map((entry) => entry.file).join(', ');
+        summaries.set(key, `${operation} ${verb} ${entries.length} файлов группы ${prefix}-* (например: ${examples})`);
+        for (const entry of entries) summarized.add(entry.line);
+    }
+
+    const result = [];
+    const emitted = new Set();
+    for (const line of lines) {
+        if (!summarized.has(line)) {
+            result.push(line);
+            continue;
+        }
+        const match = line.match(/^([+*-]) (?:добавлен|удален|изменен): (.+)$/);
+        const prefix = groupPrefix(match[2]);
+        if (prefix === path.posix.basename(match[2].split(' -> ')[0])) {
+            result.push(line);
+            continue;
+        }
+        const key = `${match[1]}:${prefix.toLowerCase()}`;
+        if (!emitted.has(key)) {
+            result.push(summaries.get(key));
+            emitted.add(key);
+        }
+    }
+    return result;
 }
 
 // Список добавленных, измененных и удаленных ассетов
@@ -374,72 +799,86 @@ function diffAssets(oldDir, newDir) {
         ...oldLeft.map((a) => `- удален: ${a.relPath}`),
     ];
     if (!lines.length) return '';
-    return [`=== [ASSETS] Остальные файлы ===\n${lines.join('\n')}`, ...jsonPatches.filter(Boolean)].join('\n\n');
+    return [`=== [ASSETS] Остальные файлы ===\n${summarizeAssetLines(lines).join('\n')}`, ...jsonPatches.filter(Boolean)].join('\n\n');
 }
 
-// Генерация полного Diff по всем категориям
+// Генерация diff строит ограниченные секции в стабильном порядке.
 function generateSmartDiff(oldDir, newDir) {
-    const oldCats = parseVersion(oldDir);
-    const newCats = parseVersion(newDir);
-    const allCategories = new Set([...oldCats.keys(), ...newCats.keys()]);
+    return buildDiffPlan(oldDir, newDir).map((section) => section.text).filter(Boolean).join('\n\n');
+}
 
-    // Ассеты идут первыми, чтобы не потеряться при обрезке по лимиту
-    const assetList = diffAssets(oldDir, newDir);
-    const patches = assetList ? [assetList] : [];
-    const matched = matchModules(oldCats, newCats);
-    const matchedNew = new Set(matched.values());
-
-    for (const cat of allCategories) {
-        const oldList = oldCats.get(cat) || [];
-        const newList = newCats.get(cat) || [];
-        const tag = cat.split('_')[0].toUpperCase(); // [WINDOW], [TAB], [SCENE], [POP], [SITE], [CHUNK]
-
-        const pairs = [
-            ...oldList.map((o) => ({ oldFile: o, newFile: matched.get(o) || null })),
-            ...newList.filter((n) => !matchedNew.has(n)).map((n) => ({ oldFile: null, newFile: n })),
-        ];
-
-        for (const { oldFile, newFile } of pairs) {
-            // Случай 1: Модуль не изменился
-            if (oldFile && newFile && oldFile.formatted === newFile.formatted) {
-                continue;
-            }
-
-            // Случай 2: Появилось совершенно новое окно / сцена / вкладка
-            if (!oldFile && newFile) {
-                const preview = newFile.formatted.slice(0, MAX_FILE_CHARS); // Ограничиваем размер нового файла
-                patches.push(
-                    `=== [${tag}] [NEW FILE] ${newFile.baseName} (${newFile.formatted.length} chars) ===\n` +
-                    `+++ new/${newFile.baseName}\n` +
-                    preview.split('\n').map((line) => `+ ${line}`).join('\n')
-                );
-                continue;
-            }
-
-            // Случай 3: Модуль был полностью удален
-            if (oldFile && !newFile) {
-                patches.push(`=== [${tag}] [DELETED FILE] ${oldFile.baseName} ===\n--- old/${oldFile.baseName} (удален из сборки)`);
-                continue;
-            }
-
-            // Случай 4: Модуль обновился — строим Unified Diff с контекстом
-            const patch = createTwoFilesPatch(
-                `old/${oldFile.baseName}`,
-                `new/${newFile.baseName}`,
-                oldFile.formatted,
-                newFile.formatted,
-                '',
-                '',
-                { context: 3 }
-            );
-
-            if (patch.includes('@@')) {
-                patches.push(`=== [${tag}] ${oldFile.baseName} -> ${newFile.baseName} ===\n${patch}`);
-            }
-        }
+async function completeChangelog(diffText, section) {
+    const chunks = splitText(diffText, 30000, false);
+    const responses = [];
+    for (let index = 0; index < chunks.length; index++) {
+        const response = await openai.chat.completions.create({
+            model: MODEL_NAME,
+            temperature: 0.2,
+            messages: [
+                { role: 'system', content: SYSTEM_PROMPT },
+                {
+                    role: 'user',
+                    content: `Проанализируй diff бандла «${section}»${chunks.length > 1 ? ` (часть ${index + 1}/${chunks.length})` : ''} клиентской сборки игры. Составь только подтвержденные diff пункты changelog на русском. Не повторяй технические детали без пользовательского эффекта.\n\n\`\`\`diff\n${chunks[index]}\n\`\`\``,
+                },
+            ],
+        });
+        const text = response.choices[0]?.message?.content;
+        if (text?.trim()) responses.push({ section, text });
     }
+    return responses.length === 1 ? responses[0].text : await reduceChangelogs(responses);
+}
 
-    return patches.join('\n\n');
+async function reduceChangelogs(changelogs) {
+    if (changelogs.length <= 1) return changelogs[0]?.text || '';
+
+    const reduceBatch = async (batch) => {
+        const response = await openai.chat.completions.create({
+            model: MODEL_NAME,
+            temperature: 0.2,
+            messages: [
+                { role: 'system', content: SYSTEM_PROMPT },
+                {
+                    role: 'user',
+                    content: `Сведи промежуточные changelog отдельных бандлов в единый changelog. Объедини повторяющиеся изменения, сохрани конкретику и строго заданный формат системного промпта. Не добавляй фактов сверх источников.\n\n${batch.map(({ section, text }) => `### ${section}\n${text}`).join('\n\n')}`,
+                },
+            ],
+        });
+        return response.choices[0]?.message?.content || 'Ошибка получения ответа от LLM.';
+    };
+
+    let pending = changelogs;
+    while (pending.length > 1) {
+        const batches = [];
+        let batch = [];
+        let batchChars = 0;
+        for (const item of pending) {
+            const itemChars = item.text.length + item.section.length + 8;
+            if (batch.length && batchChars + itemChars > 100000) {
+                batches.push(batch);
+                batch = [];
+                batchChars = 0;
+            }
+            if (itemChars > 100000) {
+                if (batch.length) {
+                    batches.push(batch);
+                    batch = [];
+                    batchChars = 0;
+                }
+                const parts = item.text.match(/[\s\S]{1,90000}/g) || [];
+                batches.push(parts.map((text, index) => ({ section: `${item.section} (${index + 1}/${parts.length})`, text })));
+                continue;
+            }
+            batch.push(item);
+            batchChars += itemChars;
+        }
+        if (batch.length) batches.push(batch);
+
+        pending = await Promise.all(batches.map(async (items) => ({
+            section: items.map((item) => item.section).join(', '),
+            text: await reduceBatch(items),
+        })));
+    }
+    return pending[0].text;
 }
 
 // === ЗАПУСК ===
@@ -457,7 +896,9 @@ async function main() {
     }
 
     console.log('1. Анализ модулей (window, tab, scene, pop, landing, site, chunk)...');
-    const diffText = generateSmartDiff(oldDir, newDir);
+    const sections = buildDiffPlan(oldDir, newDir);
+    assertDiffPlanInvariants(sections);
+    const diffText = sections.map((section) => section.text).filter(Boolean).join('\n\n');
 
     if (!diffText.trim()) {
         console.log('Смысловых изменений между версиями не обнаружено.');
@@ -467,26 +908,28 @@ async function main() {
     fs.writeFileSync('last_debug.diff', diffText, 'utf8');
     console.log(`2. Умный Diff готов (${diffText.length} символов). Сохранен в last_debug.diff.`);
 
-    const MAX_CHARS = 1500000;
-    const payloadDiff = diffText.length > MAX_CHARS
-    ? diffText.slice(0, MAX_CHARS) + '\n\n... [DIFF ОБРЕЗАН ПО ЛИМИТУ КОНТЕКСТА] ...'
-    : diffText;
-
-    console.log(`3. Генерация Changelog через ${MODEL_NAME}...`);
-
-    const response = await openai.chat.completions.create({
-        model: MODEL_NAME,
-        temperature: 0.2,
-        messages: [
-            { role: 'system', content: SYSTEM_PROMPT },
-            {
-                role: 'user',
-                content: `Проанализируй этот Diff клиентской сборки игры и составь Changelog:\n\n\`\`\`diff\n${payloadDiff}\n\`\`\``,
-            },
-        ],
-    });
-
-    const changelog = response.choices[0]?.message?.content || 'Ошибка получения ответа от LLM.';
+    console.log(`3. Генерация changelog по ${sections.length} секциям через ${MODEL_NAME}...`);
+    const partialChangelogs = [];
+    for (const section of sections) {
+        const units = section.units || [{ label: section.section, text: section.text }];
+        const results = new Array(units.length);
+        let nextUnit = 0;
+        const workerCount = Math.min(4, units.length);
+        await Promise.all(Array.from({ length: workerCount }, async () => {
+            while (nextUnit < units.length) {
+                const index = nextUnit++;
+                const unit = units[index];
+                if (!unit.text.trim()) continue;
+                const label = unit.label || section.section;
+                const changelog = await completeChangelog(unit.text, label);
+                if (changelog.trim()) results[index] = { section: label, text: changelog };
+            }
+        }));
+        partialChangelogs.push(...results.filter(Boolean));
+    }
+    const changelog = partialChangelogs.length
+        ? await reduceChangelogs(partialChangelogs)
+        : 'Крупных функциональных изменений не обнаружено.';
 
     console.log('\n==================== CHANGELOG ====================\n');
     console.log(changelog);
@@ -505,4 +948,4 @@ if (require.main === module) {
     });
 }
 
-module.exports = { generateSmartDiff, parseVersion, matchModules, diffAssets };
+module.exports = { generateSmartDiff, parseVersion, matchModules, diffAssets, normalizeIdentifiers, buildDiffPlan };

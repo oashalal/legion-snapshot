@@ -1,0 +1,9 @@
+/node_modules
+/snapshots
+/legiongame.gg
+.env
+/.git
+/snapshots-test
+last_debug.diff
+CHANGELOG*
+
