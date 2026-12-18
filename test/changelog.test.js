@@ -190,6 +190,24 @@ test('секции diff имеют стабильный приоритет, а �
     assert.deepStrictEqual(sections, ['window', 'tab', 'site', 'chunk']);
 });
 
+test('несколько небольших файлов одной секции упаковываются в один LLM-запрос', (t) => {
+    const oldFiles = {};
+    const newFiles = {};
+    for (let index = 0; index < 12; index++) {
+        const hash = String(index).padStart(8, '0');
+        oldFiles[`window-${hash}.js`] = `export const feature${index}="old${index}";`;
+        newFiles[`window-${hash}.js`] = `export const feature${index}="new${index}";`;
+    }
+
+    const section = buildDiffPlan(tree(t, oldFiles), tree(t, newFiles))
+        .find((candidate) => candidate.section === 'window');
+
+    assert.strictEqual(section.units.length, 1);
+    for (let index = 0; index < 12; index++) {
+        assert.match(section.units[0].text, new RegExp(`window-${String(index).padStart(8, '0')}\\.js`));
+    }
+});
+
 test('хэшированные файлы с произвольными префиксами нормализуются при сравнении', (t) => {
     const a = tree(t, { 'custom-AAAAAAAA.js': 'const a=e=>e.title;console.log(a);' });
     const b = tree(t, { 'custom-BBBBBBBB.js': 'const result=item=>item.title;console.log(result);' });

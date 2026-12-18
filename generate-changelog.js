@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const readline = require('readline');
 const acorn = require('acorn');
 const beautify = require('js-beautify');
 const { createTwoFilesPatch, diffArrays } = require('diff');
@@ -16,19 +17,20 @@ const openai = new OpenAI({
     apiKey: API_KEY,
 });
 
-const MAX_FILE_CHARS = 500000; // предел на содержимое одного нового файла или JSON
-const CHUNK_FILE_CHARS = 12000;
-const BUNDLE_DIFF_CHARS = 30000;
+const MAX_FILE_CHARS = 5000000; // предел на содержимое одного нового файла или JSON
+const CHUNK_FILE_CHARS = 120000;
+const BUNDLE_DIFF_CHARS = 100000;
+const LLM_REQUEST_CHARS = 220000;
 const SECTION_CHAR_LIMITS = {
     assets: 100000,
-    window: 100000,
-    tab: 80000,
-    scene: 80000,
-    pop: 50000,
+    window: 1000000,
+    tab: 800000,
+    scene: 800000,
+    pop: 500000,
     landing: 60000,
     site: 100000,
-    other: 30000,
-    chunk: 80000,
+    other: 300900,
+    chunk: 800090,
 };
 const CODE_FILE_REGEX = /\.(js|css|html)$/i;
 
@@ -88,6 +90,23 @@ function collectFiles(dir) {
     }
     walk(dir);
     return results;
+}
+
+function countAnalyzedFiles(rootDir) {
+    let count = 0;
+    function walk(dir) {
+        if (!fs.existsSync(dir)) return;
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+            const fullPath = path.join(dir, entry.name);
+            if (entry.isDirectory()) {
+                walk(fullPath);
+            } else if (CODE_FILE_REGEX.test(entry.name) || !entry.name.startsWith('.')) {
+                count++;
+            }
+        }
+    }
+    walk(rootDir);
+    return count;
 }
 
 // Слова, которые минификатор не переименовывает (всё остальное вне свойств — локальные имена)
@@ -398,12 +417,90 @@ function splitText(text, maxChars, splitLines = true) {
     return chunks;
 }
 
-function buildDiffPlan(oldDir, newDir) {
-    const oldCats = parseVersion(oldDir);
-    const newCats = parseVersion(newDir);
+function createProgressBar(label, initialTotal) {
+    const output = process.stdout;
+    const interactive = output.isTTY;
+    let completed = 0;
+    let total = initialTotal;
+    let lastReportedStep = -1;
+    let lastReportedCompleted = -1;
+    let finished = false;
+
+    const formatBar = () => {
+        const width = 24;
+        const ratio = total ? Math.min(completed / total, 1) : 1;
+        const filled = Math.floor(ratio * width);
+        const bar = `${'█'.repeat(filled)}${'░'.repeat(width - filled)}`;
+        return `${label.padEnd(20)} [${bar}] ${completed}/${total}`;
+    };
+
+    const render = (force = false) => {
+        if (finished) return;
+        if (interactive) {
+            readline.clearLine(output, 0);
+            output.write(`\r${formatBar()}`);
+            return;
+        }
+
+        const step = total ? Math.floor((completed / total) * 10) : 10;
+        if (step > lastReportedStep || (force && completed !== lastReportedCompleted)) {
+            console.log(formatBar());
+            lastReportedStep = step;
+            lastReportedCompleted = completed;
+        }
+    };
+
+    render();
+    return {
+        addTotal(count) {
+            total += count;
+            render();
+        },
+        increment() {
+            completed++;
+            render();
+        },
+        finish() {
+            render(true);
+            finished = true;
+            if (interactive) output.write('\n');
+        },
+    };
+}
+
+function groupDiffUnits(units, section, maxChars) {
+    const groups = [];
+    let current = [];
+    let currentText = '';
+
+    for (const unit of units) {
+        const separator = current.length ? '\n\n' : '';
+        if (current.length && currentText.length + separator.length + unit.text.length > maxChars) {
+            groups.push({ units: current, text: currentText });
+            current = [];
+            currentText = '';
+        }
+
+        current.push(unit);
+        currentText += `${current.length > 1 ? '\n\n' : ''}${unit.text}`;
+    }
+
+    if (current.length) groups.push({ units: current, text: currentText });
+
+    return groups.map(({ units: groupedUnits, text }) => ({
+        label: groupedUnits.length === 1
+            ? groupedUnits[0].label
+            : `${section} (${groupedUnits.length} файлов)`,
+        text,
+    }));
+}
+
+function buildDiffPlan(oldDir, newDir, onAnalysisFile, onDiffPair) {
+    const oldCats = parseVersion(oldDir, onAnalysisFile);
+    const newCats = parseVersion(newDir, onAnalysisFile);
     const parts = [];
 
-    const assetList = diffAssets(oldDir, newDir);
+    const assetList = diffAssets(oldDir, newDir, onAnalysisFile);
     if (assetList) {
         const assetParts = assetList.split('\n\n');
         for (const text of assetParts) {
@@ -429,6 +526,13 @@ function buildDiffPlan(oldDir, newDir) {
             - (rankB < 0 ? DIFF_SECTION_ORDER.indexOf('other') : rankB) || a.localeCompare(b);
     });
 
+    const diffPairTotal = categoryOrder.reduce((total, cat) => {
+        const oldList = oldCats.get(cat) || [];
+        const newList = newCats.get(cat) || [];
+        return total + oldList.length + newList.filter((file) => !matchedNew.has(file)).length;
+    }, 0);
+    onDiffPair?.(0, diffPairTotal);
+
     for (const cat of categoryOrder) {
         const oldList = [...(oldCats.get(cat) || [])].sort((a, b) => a.relPath.localeCompare(b.relPath));
         const newList = [...(newCats.get(cat) || [])].sort((a, b) => a.relPath.localeCompare(b.relPath));
@@ -441,6 +545,7 @@ function buildDiffPlan(oldDir, newDir) {
         ];
 
         for (const { oldFile, newFile } of pairs) {
+            onDiffPair?.(1, diffPairTotal);
             let text;
             if (oldFile && newFile) {
                 const patch = createAlphaNormalizedPatch(oldFile, newFile);
@@ -511,8 +616,8 @@ function buildDiffPlan(oldDir, newDir) {
         sections.push({
             section,
             text,
-            // Map этап работает по каждому бандлу, используя его индивидуальный лимит.
-            units: sectionParts,
+            // Один map-запрос обрабатывает несколько файлов одной секции.
+            units: groupDiffUnits(sectionParts, section, LLM_REQUEST_CHARS),
         });
     }
     return sections;
@@ -532,7 +637,7 @@ function assertDiffPlanInvariants(sections) {
 }
 
 // Разбор структуры файлов версии по категориям (window, tab, scene, pop, landing, site, chunk, other)
-function parseVersion(rootDir) {
+function parseVersion(rootDir, onFileProcessed) {
     const files = collectFiles(rootDir);
     const categories = new Map();
 
@@ -543,7 +648,10 @@ function parseVersion(rootDir) {
         const raw = fs.readFileSync(absPath, 'utf8');
 
         // Пропускаем пустые заглушки вроде chunk-YDJT2IIA.js (0 байт)
-        if (!formatted) continue;
+        if (!formatted) {
+            onFileProcessed?.();
+            continue;
+        }
 
         let category = 'other';
         const match = baseName.match(PREFIX_REGEX);
@@ -571,6 +679,7 @@ function parseVersion(rootDir) {
             // Имена бандлов, на которые ссылается файл (до замены хэшей)
             refs: new Set([...raw.matchAll(INLINE_HASH_REGEX)].map((m) => m[0]).filter((n) => n !== baseName)),
         });
+        onFileProcessed?.();
     }
 
     return categories;
@@ -665,7 +774,7 @@ function matchModules(oldCats, newCats) {
 }
 
 // Все файлы, не попадающие в diff кода: относительный путь и хэш содержимого
-function collectAssets(rootDir) {
+function collectAssets(rootDir, onAssetProcessed) {
     const assets = [];
     function walk(dir) {
         for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -680,6 +789,7 @@ function collectAssets(rootDir) {
                     key: relPath.replace(/-[A-Z0-9]{6,12}(?=\.[A-Za-z0-9]+$)/i, ''),
                     hash: crypto.createHash('sha256').update(fs.readFileSync(fullPath)).digest('hex'),
                 });
+                onAssetProcessed?.();
             }
         }
     }
@@ -766,9 +876,9 @@ function summarizeAssetLines(lines) {
 }
 
 // Список добавленных, измененных и удаленных ассетов
-function diffAssets(oldDir, newDir) {
-    let oldLeft = collectAssets(oldDir);
-    let newLeft = collectAssets(newDir);
+function diffAssets(oldDir, newDir, onAssetProcessed) {
+    let oldLeft = collectAssets(oldDir, onAssetProcessed);
+    let newLeft = collectAssets(newDir, onAssetProcessed);
     const take = (same, onPair) => {
         oldLeft = oldLeft.filter((o) => {
             const i = newLeft.findIndex((n) => same(o, n));
@@ -807,42 +917,52 @@ function generateSmartDiff(oldDir, newDir) {
     return buildDiffPlan(oldDir, newDir).map((section) => section.text).filter(Boolean).join('\n\n');
 }
 
-async function completeChangelog(diffText, section) {
-    const chunks = splitText(diffText, 30000, false);
+async function completeChangelog(diffText, section, progress) {
+    const chunks = splitText(diffText, LLM_REQUEST_CHARS, false);
     const responses = [];
     for (let index = 0; index < chunks.length; index++) {
-        const response = await openai.chat.completions.create({
-            model: MODEL_NAME,
-            temperature: 0.2,
-            messages: [
-                { role: 'system', content: SYSTEM_PROMPT },
-                {
-                    role: 'user',
-                    content: `Проанализируй diff бандла «${section}»${chunks.length > 1 ? ` (часть ${index + 1}/${chunks.length})` : ''} клиентской сборки игры. Составь только подтвержденные diff пункты changelog на русском. Не повторяй технические детали без пользовательского эффекта.\n\n\`\`\`diff\n${chunks[index]}\n\`\`\``,
-                },
-            ],
-        });
+        let response;
+        try {
+            response = await openai.chat.completions.create({
+                model: MODEL_NAME,
+                temperature: 0.2,
+                messages: [
+                    { role: 'system', content: SYSTEM_PROMPT },
+                    {
+                        role: 'user',
+                        content: `Проанализируй diff бандла «${section}»${chunks.length > 1 ? ` (часть ${index + 1}/${chunks.length})` : ''} клиентской сборки игры. Составь только подтвержденные diff пункты changelog на русском. Не повторяй технические детали без пользовательского эффекта.\n\n\`\`\`diff\n${chunks[index]}\n\`\`\``,
+                    },
+                ],
+            });
+        } finally {
+            progress.increment();
+        }
         const text = response.choices[0]?.message?.content;
         if (text?.trim()) responses.push({ section, text });
     }
-    return responses.length === 1 ? responses[0].text : await reduceChangelogs(responses);
+    return responses.length === 1 ? responses[0].text : await reduceChangelogs(responses, progress);
 }
 
-async function reduceChangelogs(changelogs) {
+async function reduceChangelogs(changelogs, progress) {
     if (changelogs.length <= 1) return changelogs[0]?.text || '';
 
     const reduceBatch = async (batch) => {
-        const response = await openai.chat.completions.create({
-            model: MODEL_NAME,
-            temperature: 0.2,
-            messages: [
-                { role: 'system', content: SYSTEM_PROMPT },
-                {
-                    role: 'user',
-                    content: `Сведи промежуточные changelog отдельных бандлов в единый changelog. Объедини повторяющиеся изменения, сохрани конкретику и строго заданный формат системного промпта. Не добавляй фактов сверх источников.\n\n${batch.map(({ section, text }) => `### ${section}\n${text}`).join('\n\n')}`,
-                },
-            ],
-        });
+        let response;
+        try {
+            response = await openai.chat.completions.create({
+                model: MODEL_NAME,
+                temperature: 0.2,
+                messages: [
+                    { role: 'system', content: SYSTEM_PROMPT },
+                    {
+                        role: 'user',
+                        content: `Сведи промежуточные changelog отдельных бандлов в единый changelog. Объедини повторяющиеся изменения, сохрани конкретику и строго заданный формат системного промпта. Не добавляй фактов сверх источников.\n\n${batch.map(({ section, text }) => `### ${section}\n${text}`).join('\n\n')}`,
+                    },
+                ],
+            });
+        } finally {
+            progress.increment();
+        }
         return response.choices[0]?.message?.content || 'Ошибка получения ответа от LLM.';
     };
 
@@ -873,6 +993,7 @@ async function reduceChangelogs(changelogs) {
         }
         if (batch.length) batches.push(batch);
 
+        progress.addTotal(batches.length);
         pending = await Promise.all(batches.map(async (items) => ({
             section: items.map((item) => item.section).join(', '),
             text: await reduceBatch(items),
@@ -895,8 +1016,21 @@ async function main() {
         process.exit(1);
     }
 
-    console.log('1. Анализ модулей (window, tab, scene, pop, landing, site, chunk)...');
-    const sections = buildDiffPlan(oldDir, newDir);
+    const analysisTotal = countAnalyzedFiles(oldDir) + countAnalyzedFiles(newDir);
+    console.log(`1. Анализ модулей и ассетов (${analysisTotal} файлов)...`);
+    const analysisProgress = createProgressBar('Анализ файлов', analysisTotal);
+    const diffProgress = createProgressBar('Построение diff', 0);
+    const sections = buildDiffPlan(
+        oldDir,
+        newDir,
+        () => analysisProgress.increment(),
+        (increment, total) => {
+            if (increment === 0) diffProgress.addTotal(total);
+            else diffProgress.increment();
+        },
+    );
+    analysisProgress.finish();
+    diffProgress.finish();
     assertDiffPlanInvariants(sections);
     const diffText = sections.map((section) => section.text).filter(Boolean).join('\n\n');
 
@@ -908,10 +1042,21 @@ async function main() {
     fs.writeFileSync('last_debug.diff', diffText, 'utf8');
     console.log(`2. Умный Diff готов (${diffText.length} символов). Сохранен в last_debug.diff.`);
 
-    console.log(`3. Генерация changelog по ${sections.length} секциям через ${MODEL_NAME}...`);
+    console.log(`3. Запросы к ${MODEL_NAME} по ${sections.length} секциям...`);
     const partialChangelogs = [];
-    for (const section of sections) {
-        const units = section.units || [{ label: section.section, text: section.text }];
+    const unitsBySection = sections.map((section) => ({
+        section,
+        units: (section.units || [{ label: section.section, text: section.text }])
+            .filter((unit) => unit.text.trim()),
+    }));
+    const generationTotal = unitsBySection.reduce((total, item) => total + item.units.length, 0);
+    const requestTotal = unitsBySection.reduce((total, item) => total + item.units.reduce(
+        (count, unit) => count + splitText(unit.text, LLM_REQUEST_CHARS, false).length,
+        0,
+    ), 0);
+    const progress = createProgressBar('Запросы к LLM', requestTotal);
+
+    for (const { section, units } of unitsBySection) {
         const results = new Array(units.length);
         let nextUnit = 0;
         const workerCount = Math.min(4, units.length);
@@ -919,17 +1064,17 @@ async function main() {
             while (nextUnit < units.length) {
                 const index = nextUnit++;
                 const unit = units[index];
-                if (!unit.text.trim()) continue;
                 const label = unit.label || section.section;
-                const changelog = await completeChangelog(unit.text, label);
+                const changelog = await completeChangelog(unit.text, label, progress);
                 if (changelog.trim()) results[index] = { section: label, text: changelog };
             }
         }));
         partialChangelogs.push(...results.filter(Boolean));
     }
     const changelog = partialChangelogs.length
-        ? await reduceChangelogs(partialChangelogs)
+        ? await reduceChangelogs(partialChangelogs, progress)
         : 'Крупных функциональных изменений не обнаружено.';
+    progress.finish();
 
     console.log('\n==================== CHANGELOG ====================\n');
     console.log(changelog);
